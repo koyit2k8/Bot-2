@@ -48,42 +48,57 @@ IMMUNE_ROLE_NAMES = {
 }
 IMMUNE_ROLE_NAMES_LOWER = {name.strip().lower() for name in IMMUNE_ROLE_NAMES}
 
-# --- CẤU HÌNH BỘ LỌC NỘI DUNG ---
 MILD_BAD_WORDS = [
     # Từ khóa cũ của bạn
     "đm", "sv", "dm", "đkm", "dkm", "vcl", "vl", "cc", "cl", "địt", "dit", "ngu", "dốt", "óc thú", "óc",
     "cặc", "cak", "lồn", "lon", "buồi", "buoi", "đéo", "deo", "vãi lồn",
-    "óc chó", "oc cho", "súc vật", "suc vat", "con chó", "ngu vcl", "mẹ mày",
+    "óc chó", "oc cho", "súc vật", "suc vat", "con chó", "ngu vcl", "mẹ mày", "loạn luân", "loan luan",
     "bố mày", "fuck", "shit", "bitch", "asshole", "bastard", "dick", "pussy",
 
-    # Chửi thề, viết tắt, teencode tiếng Việt
-    "đmm", "dmm", "đcm", "dcm", "clm", "cmm", "cmnr", "vkl", "vcc", "đếch", "dech",
-    "đĩ", "con đĩ", "thằng đĩ", "cave", "phò", "đồ chó", "chó chết", "chó đẻ", "cho de",
-    "súc sinh", "suc sinh", "mất dạy", "mat day", "vô học", "vo hoc", "rác rưởi", "rac ruoi",
-    "thứ rác", "đần độn", "dan don", "não tàn", "nao tan", "não phẳng", "nao phang",
-    "bại não", "bai nao", "thiểu năng", "thieu nang", "ngáo đá", "ngao da",
+    # Chửi thề, viết tắt, teencode & lách luật tiếng Việt
+    "đmm", "dmm", "đcm", "dcm", "đcmm", "dcmm", "dkmm", "clm", "cmm", "cmnr", "vkl", "vcc", "đếch", "dech",
+    "djt", "d1t", "l0n", "loz", "lìn", "c4c", "cẹc", "bu0i", "đm mày", "đcm mày",
+    "đĩ", "con đĩ", "thằng đĩ", "cave", "phò", "đồ chó", "chó chết", "chó đẻ", "cho de", "chó má", "cho ma",
+    "súc sinh", "suc sinh", "đồ súc sinh", "lũ súc vật", "bọn súc vật", "thứ súc vật",
+    "mất dạy", "mat day", "thứ mất dạy", "vô học", "vo hoc", "vô văn hóa", "vo van hoa", "thất học", "that hoc",
+    "rác rưởi", "rac ruoi", "thứ rác", "rẻ rách", "re rach", "cặn bã", "can ba", "đồ cặn bã", "lũ cặn bã",
+    "đần độn", "dan don", "đồ đần", "ngu đần", "ngu bẩm sinh", "não tàn", "nao tan", "não phẳng", "nao phang",
+    "bại não", "bai nao", "thiểu năng", "thieu nang", "ngáo đá", "ngao da", "não tôm",
     "trẻ trâu", "tre trau", "sửu nhi", "suu nhi", "thằng ranh", "con ranh",
-    "bố láo", "bo lao", "láo toét", "lao toet", "xạo lồn", "xao lon", "xàm lồn", "xam lon",
-    "hãm lồn", "ham lon", "nứng", "nứng cặc", "nứng lồn", "bú cu", "bu cu", "bú cặc", "bu cac",
-    "mút cặc", "mut cac", "liếm lồn", "liem lon", "đụ", "đụ má", "du ma", "đụ mẹ", "du me",
-    "địt mẹ", "dit me", "địt cụ", "dit cu", "địt bà", "dit ba", "đồ ngu", "ngu học",
-    "ngu ngục", "ngu si", "ngu như chó", "ngu như bò", "mẹ kiếp", "me kiep",
-    "tiên sư", "tien su", "cha mày", "cha may", "cả họ nhà mày", "tổ sư", "to su",
-    "cút đi", "cút mẹ", "cut me", "cút xéo", "biến mẹ", "bien me", "chết mẹ", "chet me",
-    "vãi cặc", "vai cac", "vãi cứt", "ăn cứt", "an cut", "liếm đít",
+    "bố láo", "bo lao", "láo toét", "lao toet", "láo lồn", "ngáo lồn", "ngao lon",
+    "xạo lồn", "xao lon", "xàm lồn", "xam lon", "hãm lồn", "ham lon",
+    "nứng", "nứng cặc", "nứng lồn", "bú cu", "bu cu", "bú cặc", "bu cac", "ngậm cặc", "ngậm lồn",
+    "mút cặc", "mut cac", "liếm lồn", "liem lon", "bú bòi", "bú dái", "liếm dái",
+    "chịch", "chich", "xoạc", "xoac", "thủ dâm", "dâm đãng", "biến thái", "bệnh hoạn",
+    "đụ", "đụ má", "du ma", "đụ mẹ", "du me", "đụ cả lò", "địt cả lò", "địt con mẹ", "dit con me",
+    "địt mẹ", "dit me", "địt cụ", "dit cu", "địt bà", "dit ba", "lồn mẹ", "lon me",
+    "đầu buồi", "dau buoi", "đầu cặc", "dau cac", "như lồn", "như cặc", "như cc", "như cl", "như đầu buồi",
+    "mặt lồn", "mat lon", "mặt cặc", "mat cac", "mặt chó", "mat cho",
+    "đồ ngu", "ngu học", "ngu ngục", "ngu si", "ngu như chó", "ngu như bò", "đồ điên", "thằng điên", "con điên",
+    "mẹ kiếp", "me kiep", "tiên sư", "tien su", "bố tiên sư", "mẹ tiên sư",
+    "cha mày", "cha may", "cụ mày", "mả cha", "ma cha", "mả mẹ", "ma me", "cả họ nhà mày", "tổ sư", "to su",
+    "khốn nạn", "khon nan", "đồ khốn", "thằng khốn", "con khốn", "đê tiện", "bỉ ổi", "hèn hạ",
+    "cút đi", "cút mẹ", "cut me", "cút xéo", "cút xéo đi", "biến mẹ", "bien me", "biến đi", "chết mẹ", "chet me",
+    "vãi cặc", "vai cac", "vãi cả lồn", "vãi cả cặc", "vãi cả đái", "vãi cứt", "ăn cứt", "an cut", "liếm đít",
 
-    # Từ ngữ kích động war, công kích, toxic
-    "gáy đi", "gáy to lên", "sủa đi", "sủa tiếp đi", "sủa to lên", "chó sủa",
+    # Từ ngữ kích động war, công kích, khiêu khích, toxic
+    "gáy đi", "gáy lên", "gáy to lên", "gáy mạnh lên", "gáy tiếp đi",
+    "sủa đi", "sủa tiếp đi", "sủa nữa đi", "sủa to lên", "sủa hay lắm", "chó sủa",
     "cắn đi", "táp đi", "cay cú", "cay à", "cay lắm à", "non lắm", "gà vãi",
-    "phế vật", "phe vat", "đồ phế", "rác server", "server rác", "sv rác",
+    "câm mồm", "cam mom", "câm mẹ mồm", "ngậm mồm", "ngậm họng",
+    "phế vật", "phe vat", "đồ phế", "phế phẩm", "thứ bỏ đi",
+    "rác server", "server rác", "sv rác", "biến khỏi server",
     "admin ngu", "ad ngu", "mod ngu", "bot ngu", "lũ ngu", "bọn ngu", "thứ ngu",
-    "lũ chó", "bọn chó", "thằng hèn", "đồ hèn", "bú fame", "bu fame", "bú liếm",
-    "nhục như chó", "nhục nhã", "biến khỏi server",
+    "lũ chó", "bọn chó", "lũ chó đẻ", "bọn chó đẻ", "thằng hèn", "đồ hèn", "thằng hèn nhát",
+    "bú fame", "bu fame", "bú liếm", "bú đít", "chó săn",
+    "nhục như chó", "nhục nhã", "sống chật đất", "phí oxy", "tốn oxy", "tắt thở đi",
 
     # Chửi thề / toxic tiếng Anh
-    "fucker", "fucking", "motherfucker", "bullshit", "son of a bitch",
-    "cunt", "whore", "slut", "retard", "retarded", "idiot", "moron",
-    "dumbass", "stfu", "gtfo", "wtf",
+    "fucker", "fucking", "motherfucker", "fck", "fuk", "fucc", "sh1t", "b1tch",
+    "bullshit", "son of a bitch", "dickhead", "cock", "cocksucker", "twat", "wanker",
+    "prick", "dipshit", "jackass", "asswipe", "scumbag", "cunt", "whore", "slut",
+    "retard", "retarded", "idiot", "moron", "dumbass", "pathetic", "degenerate",
+    "dogwater", "stfu", "gtfo", "sybau", "wtf",
 ]
 
 SEVERE_BAD_WORDS = [
