@@ -3,12 +3,15 @@ from discord.ext import commands
 import asyncio
 import json
 import re
+import shutil
 import unicodedata
+import urllib.request
 from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 import os
 from flask import Flask
 from threading import Thread
+import yt_dlp
 
 # --- CẤU HÌNH MÚI GIỜ VIỆT NAM (UTC+7) ---
 VN_TZ = timezone(timedelta(hours=7))
@@ -18,7 +21,7 @@ app = Flask('')
 
 @app.route('/')
 def home():
-    return "Bot Security Pro is running 24/7!"
+    return "Bot Security Pro & Music is running 24/7!"
 
 def run_web():
     port = int(os.environ.get("PORT", 10000))
@@ -27,6 +30,36 @@ def run_web():
 def keep_alive():
     t = Thread(target=run_web, daemon=True)
     t.start()
+
+# --- CẤU HÌNH FFMPEG & YT-DLP ---
+FFMPEG_EXECUTABLE = shutil.which("ffmpeg")
+if not FFMPEG_EXECUTABLE:
+    try:
+        import imageio_ffmpeg
+        FFMPEG_EXECUTABLE = imageio_ffmpeg.get_ffmpeg_exe()
+    except ImportError:
+        FFMPEG_EXECUTABLE = "ffmpeg"
+
+YTDL_OPTIONS = {
+    "format": "bestaudio/best",
+    "noplaylist": True,
+    "quiet": True,
+    "no_warnings": True,
+    "default_search": "ytsearch",
+    "source_address": "0.0.0.0",
+}
+
+FFMPEG_OPTIONS = {
+    "before_options": "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5",
+    "options": "-vn",
+}
+
+ytdl = yt_dlp.YoutubeDL(YTDL_OPTIONS)
+
+MUSIC_URL_REGEX = re.compile(
+    r"(https?://(?:www\.|m\.|music\.|open\.)?(?:youtube\.com|youtu\.be|soundcloud\.com|spotify\.com)/[^\s]+)",
+    re.IGNORECASE
+)
 
 # --- CẤU HÌNH BOT ---
 TOKEN = os.getenv("DISCORD_TOKEN")
@@ -156,9 +189,11 @@ goodbye_channels = {}
 log_channels = {}
 raid_mode_guilds = {}
 
-# Điều phối Voice Watcher thủ công (!join / !leave)
+# Điều phối Voice Watcher & Hàng chờ nhạc
 manual_voice_room = {}           # {guild_id: channel_id}
 manual_voice_paused = set()      # {guild_id}
+music_queues = defaultdict(deque)  # {guild_id: deque([{title, stream_url, webpage_url, requester, text_channel}])}
+current_tracks = {}              # {guild_id: dict}
 
 # Bộ nhớ theo dõi & Chống lặp API (Anti-Rate-Limit)
 user_msg_timestamps = defaultdict(lambda: deque(maxlen=25))
@@ -449,6 +484,143 @@ async def apply_punishment(message: discord.Message, severity: str, reason: str)
 
 
 # ==========================================
+# HỆ THỐNG PHÁT NHẠC TỰ ĐỘNG (YOUTUBE / SOUNDCLOUD / SPOTIFY)
+# ==========================================
+
+def get_spotify_search_query(url: str) -> str:
+    """Lấy tên bài hát + nghệ sĩ từ link Spotify qua oEmbed để tìm phát trên YouTube."""
+    oembed_url = f"https://open.spotify.com/oembed?url={urllib.request.quote(url, safe='')}"
+    req = urllib.request.Request(oembed_url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=8) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+        title = data.get("title", "").strip()
+        if title:
+            return f"ytsearch1:{title}"
+    raise ValueError("Không thể đọc thông tin bài hát từ link Spotify này.")
+
+
+def extract_track_info(url: str) -> dict:
+    """Trích xuất luồng âm thanh (chạy trong thread riêng để không block bot)."""
+    query = url
+    if "spotify.com" in url.lower():
+        query = get_spotify_search_query(url)
+
+    info = ytdl.extract_info(query, download=False)
+    if "entries" in info:
+        entries = [e for e in info["entries"] if e]
+        if not entries:
+            raise ValueError("Không tìm thấy bài hát phù hợp.")
+        info = entries[0]
+
+    return {
+        "title": info.get("title", "Bài hát không rõ tên"),
+        "stream_url": info["url"],
+        "webpage_url": info.get("webpage_url", url),
+        "duration": info.get("duration") or 0,
+    }
+
+
+def format_duration(seconds: int) -> str:
+    if not seconds:
+        return "Trực tiếp / Không rõ"
+    m, s = divmod(int(seconds), 60)
+    h, m = divmod(m, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+
+
+async def play_next_in_queue(guild: discord.Guild):
+    """Phát bài tiếp theo trong hàng chờ của server."""
+    voice_client = guild.voice_client
+    if not voice_client or not voice_client.is_connected():
+        music_queues[guild.id].clear()
+        current_tracks.pop(guild.id, None)
+        return
+
+    if not music_queues[guild.id]:
+        current_tracks.pop(guild.id, None)
+        # Hết nhạc -> bật lại tự tắt mic cho bot khi đứng canh phòng
+        try:
+            await guild.change_voice_state(channel=voice_client.channel, self_mute=True, self_deaf=False)
+        except Exception:
+            pass
+        return
+
+    track = music_queues[guild.id].popleft()
+    current_tracks[guild.id] = track
+
+    # Đảm bảo bot mở mic để phát nhạc (vẫn giữ self_deaf=False để canh Soundboard)
+    try:
+        await guild.change_voice_state(channel=voice_client.channel, self_mute=False, self_deaf=False)
+    except Exception:
+        pass
+
+    def after_playing(error):
+        if error:
+            print(f"Lỗi phát nhạc ở {guild.name}: {error}")
+        fut = asyncio.run_coroutine_threadsafe(play_next_in_queue(guild), bot.loop)
+        try:
+            fut.result()
+        except Exception:
+            pass
+
+    source = discord.FFmpegPCMAudio(
+        track["stream_url"],
+        executable=FFMPEG_EXECUTABLE,
+        **FFMPEG_OPTIONS
+    )
+    voice_client.play(source, after=after_playing)
+
+    embed = discord.Embed(
+        title="🎵 ĐANG PHÁT NHẠC",
+        description=(
+            f"**[{track['title']}]({track['webpage_url']})**\n"
+            f"⏱️ Thời lượng: `{format_duration(track['duration'])}` • Yêu cầu bởi {track['requester'].mention}"
+        ),
+        color=discord.Color.green()
+    )
+    try:
+        await track["text_channel"].send(embed=embed)
+    except Exception:
+        pass
+
+
+async def handle_music_link(message: discord.Message, url: str):
+    """Tự động xử lý link nhạc dán trực tiếp vào chat của phòng call."""
+    guild = message.guild
+    target_vc = message.channel
+    manual_voice_paused.discard(guild.id)
+
+    voice_client = guild.voice_client
+    try:
+        if voice_client and voice_client.is_connected():
+            if voice_client.channel != target_vc:
+                await voice_client.move_to(target_vc)
+        else:
+            voice_client = await target_vc.connect(self_mute=False, self_deaf=False)
+    except Exception as e:
+        await message.channel.send(f"❌ Bot không thể vào phòng call để phát nhạc: `{e}`")
+        return
+
+    try:
+        track = await asyncio.to_thread(extract_track_info, url)
+    except Exception as e:
+        await message.channel.send(f"❌ Không thể phát link nhạc này: `{e}`")
+        return
+
+    track["requester"] = message.author
+    track["text_channel"] = message.channel
+
+    music_queues[guild.id].append(track)
+
+    if voice_client.is_playing() or voice_client.is_paused():
+        await message.channel.send(
+            f"➕ Đã thêm vào hàng chờ (#{len(music_queues[guild.id])}): **{track['title']}**"
+        )
+    else:
+        await play_next_in_queue(guild)
+
+
+# ==========================================
 # HỆ THỐNG AN NINH VOICE & SOUNDBOARD 24/7
 # ==========================================
 
@@ -458,6 +630,15 @@ async def manage_voice_watcher(guild: discord.Guild):
         return
 
     voice_client = guild.voice_client
+
+    # Nếu bot đang phát nhạc / tạm dừng nhạc hoặc còn bài trong hàng chờ -> KHÔNG tự chuyển phòng
+    if voice_client and (voice_client.is_playing() or voice_client.is_paused() or music_queues[guild.id]):
+        if voice_client.channel and any(not m.bot for m in voice_client.channel.members):
+            return
+        # Nếu mọi người trong phòng đang nghe nhạc rời hết -> dừng nhạc & dọn hàng chờ
+        music_queues[guild.id].clear()
+        current_tracks.pop(guild.id, None)
+        voice_client.stop()
 
     pinned_id = manual_voice_room.get(guild.id)
     if pinned_id:
@@ -575,7 +756,6 @@ async def on_socket_raw_receive(msg):
         return
 
     data = payload.get("d") or {}
-    # Mọi âm thanh Soundboard (mặc định, nội bộ, máy chủ khác) đều có sound_id
     if data.get("sound_id") is None:
         return
 
@@ -742,12 +922,12 @@ async def on_webhooks_update(channel):
 
 
 # ==========================================
-# SỰ KIỆN BOT & KIỂM DUYỆT TIN NHẮN
+# SỰ KIỆN BOT, KIỂM DUYỆT & AUTO PHÁT NHẠC
 # ==========================================
 
 @bot.event
 async def on_ready():
-    print(f"Bot An Ninh Cấp Cao đã đăng nhập: {bot.user}")
+    print(f"Bot An Ninh Cấp Cao & Phát Nhạc đã đăng nhập: {bot.user}")
     for guild in bot.guilds:
         await manage_voice_watcher(guild)
 
@@ -757,11 +937,20 @@ async def on_message(message: discord.Message):
     if message.guild is None or message.author.bot:
         return
 
+    # 1. Kiểm tra an ninh tin nhắn (trừ các role miễn nhiễm)
     if isinstance(message.author, discord.Member) and not is_immune(message.author):
         severity, reason = check_message_violation(message)
         if severity:
             await apply_punishment(message, severity, reason)
             return
+
+    # 2. Nếu gửi link nhạc vào phần chat của phòng Voice/Stage -> Tự động vào phát nhạc
+    if isinstance(message.channel, (discord.VoiceChannel, discord.StageChannel)):
+        if not message.content.startswith("!"):
+            match = MUSIC_URL_REGEX.search(message.content or "")
+            if match:
+                await handle_music_link(message, match.group(1))
+                return
 
     await bot.process_commands(message)
 
@@ -780,8 +969,62 @@ async def on_message_edit(before: discord.Message, after: discord.Message):
 
 
 # ==========================================
-# LỆNH QUẢN TRỊ: VOICE, KHÓA KÊNH, RAID MODE, LOG
+# LỆNH PHÁT NHẠC & QUẢN TRỊ AN NINH
 # ==========================================
+
+@bot.command(name="skip")
+async def skip_music(ctx):
+    vc = ctx.guild.voice_client
+    if vc and (vc.is_playing() or vc.is_paused()):
+        vc.stop()
+        await ctx.send("⏭️ Đã chuyển sang bài tiếp theo!")
+    else:
+        await ctx.send("ℹ️ Hiện không có bài hát nào đang phát.")
+
+
+@bot.command(name="pause")
+async def pause_music(ctx):
+    vc = ctx.guild.voice_client
+    if vc and vc.is_playing():
+        vc.pause()
+        await ctx.send("⏸️ Đã tạm dừng phát nhạc.")
+
+
+@bot.command(name="resume")
+async def resume_music(ctx):
+    vc = ctx.guild.voice_client
+    if vc and vc.is_paused():
+        vc.resume()
+        await ctx.send("▶️ Đã tiếp tục phát nhạc.")
+
+
+@bot.command(name="stop")
+async def stop_music(ctx):
+    music_queues[ctx.guild.id].clear()
+    current_tracks.pop(ctx.guild.id, None)
+    vc = ctx.guild.voice_client
+    if vc and (vc.is_playing() or vc.is_paused()):
+        vc.stop()
+    await ctx.send("⏹️ Đã dừng phát nhạc và xóa hàng chờ (bot vẫn ở lại canh an ninh phòng).")
+
+
+@bot.command(name="queue")
+async def show_queue(ctx):
+    now_playing = current_tracks.get(ctx.guild.id)
+    queue = list(music_queues[ctx.guild.id])
+    if not now_playing and not queue:
+        await ctx.send("📭 Hàng chờ nhạc hiện đang trống.")
+        return
+
+    lines = []
+    if now_playing:
+        lines.append(f"▶️ **Đang phát:** {now_playing['title']}")
+    for idx, t in enumerate(queue[:10], start=1):
+        lines.append(f"`{idx}.` {t['title']}")
+    if len(queue) > 10:
+        lines.append(f"...và {len(queue) - 10} bài khác.")
+    await ctx.send("\n".join(lines))
+
 
 @bot.command(name="join")
 @commands.has_permissions(move_members=True)
@@ -810,6 +1053,8 @@ async def join_voice(ctx):
 async def leave_voice(ctx):
     manual_voice_room.pop(ctx.guild.id, None)
     manual_voice_paused.add(ctx.guild.id)
+    music_queues[ctx.guild.id].clear()
+    current_tracks.pop(ctx.guild.id, None)
     if ctx.guild.voice_client and ctx.guild.voice_client.is_connected():
         await ctx.guild.voice_client.disconnect(force=True)
         await ctx.send("👋 Bot đã rời phòng call (gõ `!join` khi muốn gọi bot vào lại).")
@@ -950,6 +1195,7 @@ async def security_status(ctx):
         description=(
             f"• **Anti-Spam / Anti-Profanity / Anti-Phishing:** 🟢 Đang hoạt động\n"
             f"• **An ninh Voice & Soundboard (24/7 Auto):** 🟢 Đang hoạt động\n"
+            f"• **Auto Phát Nhạc (YouTube/SoundCloud/Spotify):** 🟢 Sẵn sàng\n"
             f"• **Anti-Nuke (Chống phá kênh/role/ban):** 🟢 Đang hoạt động\n"
             f"• **Chế độ Anti-Raid:** {raid_active}\n"
             f"• **Kênh Security Log:** {log_text}"
