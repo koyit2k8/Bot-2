@@ -140,6 +140,10 @@ goodbye_channels = {}
 log_channels = {}
 raid_mode_guilds = {}
 
+# Điều phối Voice Watcher thủ công (!join / !leave)
+manual_voice_room = {}           # {guild_id: channel_id}
+manual_voice_paused = set()      # {guild_id}
+
 # Bộ nhớ theo dõi & Chống lặp API (Anti-Rate-Limit)
 user_msg_timestamps = defaultdict(lambda: deque(maxlen=25))
 user_recent_contents = defaultdict(lambda: deque(maxlen=10))
@@ -434,11 +438,25 @@ async def apply_punishment(message: discord.Message, severity: str, reason: str)
 
 async def manage_voice_watcher(guild: discord.Guild):
     """Tự động vào phòng call đang có người (self-mute & self-deaf) để bắt spam Soundboard 24/7."""
+    if guild.id in manual_voice_paused:
+        return
+
+    voice_client = guild.voice_client
+
+    # Nếu đang ghim thủ công bằng !join và phòng đó vẫn còn người -> giữ nguyên
+    pinned_id = manual_voice_room.get(guild.id)
+    if pinned_id:
+        pinned_ch = guild.get_channel(pinned_id)
+        if pinned_ch and any(not m.bot for m in pinned_ch.members):
+            if voice_client and voice_client.is_connected() and voice_client.channel == pinned_ch:
+                return
+        else:
+            manual_voice_room.pop(guild.id, None)
+
     active_rooms = [
         vc for vc in guild.voice_channels
         if any(not m.bot for m in vc.members)
     ]
-    voice_client = guild.voice_client
 
     if not active_rooms:
         if voice_client and voice_client.is_connected():
@@ -448,7 +466,6 @@ async def manage_voice_watcher(guild: discord.Guild):
                 pass
         return
 
-    # Ưu tiên phòng đông người nhất
     target_room = max(active_rooms, key=lambda c: sum(1 for m in c.members if not m.bot))
 
     if voice_client and voice_client.is_connected():
@@ -482,7 +499,6 @@ async def punish_voice_spammer(member: discord.Member, reason: str):
 
     room_name = member.voice.channel.name if member.voice and member.voice.channel else "Phòng call"
 
-    # 1. Mute mic, mute loa & Kick khỏi room call ngay lập tức
     try:
         if member.voice and member.voice.channel:
             await member.edit(mute=True, deafen=True, reason=f"[Voice-Security] {reason}")
@@ -490,7 +506,6 @@ async def punish_voice_spammer(member: discord.Member, reason: str):
     except Exception as e:
         print(f"Lỗi xử lý voice {member}: {e}")
 
-    # 2. Hạn chế (Timeout): Lần 1 = 5 phút, Lần 2 trở lên = 1 tuần
     voice_violations[key] += 1
     count = voice_violations[key]
 
@@ -560,7 +575,6 @@ async def on_voice_state_update(member: discord.Member, before: discord.VoiceSta
     if not member.guild:
         return
 
-    # Cập nhật phòng call cho bot tự động canh gác
     if member.id != bot.user.id:
         await manage_voice_watcher(member.guild)
 
@@ -725,8 +739,42 @@ async def on_message_edit(before: discord.Message, after: discord.Message):
 
 
 # ==========================================
-# LỆNH QUẢN TRỊ: KHÓA KÊNH, RAID MODE, LOG
+# LỆNH QUẢN TRỊ: VOICE, KHÓA KÊNH, RAID MODE, LOG
 # ==========================================
+
+@bot.command(name="join")
+@commands.has_permissions(move_members=True)
+async def join_voice(ctx):
+    if not ctx.author.voice or not ctx.author.voice.channel:
+        await ctx.send("❌ Bạn cần vào một phòng call trước!")
+        return
+
+    channel = ctx.author.voice.channel
+    manual_voice_paused.discard(ctx.guild.id)
+    manual_voice_room[ctx.guild.id] = channel.id
+
+    try:
+        if ctx.guild.voice_client and ctx.guild.voice_client.is_connected():
+            await ctx.guild.voice_client.move_to(channel)
+            await ctx.guild.change_voice_state(channel=channel, self_mute=True, self_deaf=True)
+        else:
+            await channel.connect(self_mute=True, self_deaf=True)
+        await ctx.send(f"🎙️ Bot đã vào canh phòng **{channel.name}**!")
+    except Exception as e:
+        await ctx.send(f"❌ Không thể vào phòng call (kiểm tra quyền Connect hoặc thư viện `PyNaCl`): `{e}`")
+
+
+@bot.command(name="leave")
+@commands.has_permissions(move_members=True)
+async def leave_voice(ctx):
+    manual_voice_room.pop(ctx.guild.id, None)
+    manual_voice_paused.add(ctx.guild.id)
+    if ctx.guild.voice_client and ctx.guild.voice_client.is_connected():
+        await ctx.guild.voice_client.disconnect(force=True)
+        await ctx.send("👋 Bot đã rời phòng call (gõ `!join` khi muốn gọi bot vào lại).")
+    else:
+        await ctx.send("ℹ️ Bot hiện không ở trong phòng call nào.")
+
 
 @bot.command(name="setwelcome")
 @commands.has_permissions(administrator=True)
