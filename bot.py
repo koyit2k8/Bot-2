@@ -122,9 +122,16 @@ MIN_ACCOUNT_AGE_DAYS = 3         # Tài khoản mới tạo < 3 ngày sẽ bị 
 ANTI_NUKE_THRESHOLD = 3          # >= 3 hành động xóa kênh/role/ban trong 20s -> Anti-Nuke
 ANTI_NUKE_WINDOW = 20
 
+# An ninh Voice & Soundboard (Call)
+SOUNDBOARD_SPAM_WINDOW = 8       # Khung thời gian đếm spam Soundboard (giây)
+SOUNDBOARD_SPAM_THRESHOLD = 3    # >= 3 âm thanh Soundboard trong 8s -> Xử lý ngay
+VOICE_SPAM_WINDOW = 10           # Khung thời gian đếm spam nhảy phòng / bật-tắt mic
+VOICE_SPAM_THRESHOLD = 4         # >= 4 lần trong 10s -> Xử lý ngay
+
 intents = discord.Intents.default()
 intents.members = True
 intents.message_content = True
+intents.voice_states = True
 
 bot = commands.Bot(command_prefix="!", intents=intents)
 
@@ -140,8 +147,13 @@ user_violations = defaultdict(int)
 join_timestamps = defaultdict(lambda: deque(maxlen=30))
 nuke_actions = defaultdict(lambda: deque(maxlen=15))
 
+soundboard_spam = defaultdict(lambda: deque(maxlen=15))
+voice_spam_actions = defaultdict(lambda: deque(maxlen=15))
+voice_violations = defaultdict(int)
+
 punishment_cooldown = {}         # {(guild_id, user_id): datetime}
 anti_nuke_cooldown = {}          # {(guild_id, actor_id): datetime}
+voice_punish_cooldown = {}       # {(guild_id, user_id): datetime}
 
 
 # ==========================================
@@ -279,13 +291,11 @@ async def apply_punishment(message: discord.Message, severity: str, reason: str)
     now = datetime.now(timezone.utc)
     now_vn = datetime.now(VN_TZ).strftime("%d/%m/%Y lúc %H:%M:%S")
 
-    # Luôn xóa tin nhắn vi phạm
     try:
         await message.delete()
     except Exception:
         pass
 
-    # Chống gọi xử phạt song song nhiều lần trong 5 giây (tránh Rate Limit)
     last_punish = punishment_cooldown.get(key)
     if last_punish and (now - last_punish).total_seconds() < 5:
         return
@@ -419,6 +429,168 @@ async def apply_punishment(message: discord.Message, severity: str, reason: str)
 
 
 # ==========================================
+# HỆ THỐNG AN NINH VOICE & SOUNDBOARD 24/7
+# ==========================================
+
+async def manage_voice_watcher(guild: discord.Guild):
+    """Tự động vào phòng call đang có người (self-mute & self-deaf) để bắt spam Soundboard 24/7."""
+    active_rooms = [
+        vc for vc in guild.voice_channels
+        if any(not m.bot for m in vc.members)
+    ]
+    voice_client = guild.voice_client
+
+    if not active_rooms:
+        if voice_client and voice_client.is_connected():
+            try:
+                await voice_client.disconnect(force=True)
+            except Exception:
+                pass
+        return
+
+    # Ưu tiên phòng đông người nhất
+    target_room = max(active_rooms, key=lambda c: sum(1 for m in c.members if not m.bot))
+
+    if voice_client and voice_client.is_connected():
+        if voice_client.channel != target_room:
+            try:
+                await voice_client.move_to(target_room)
+                await guild.change_voice_state(channel=target_room, self_mute=True, self_deaf=True)
+            except Exception:
+                pass
+    else:
+        try:
+            await target_room.connect(self_mute=True, self_deaf=True)
+        except Exception as e:
+            print(f"Không thể vào voice {target_room.name} (cần cài PyNaCl): {e}")
+
+
+async def punish_voice_spammer(member: discord.Member, reason: str):
+    """Mute mic, mute loa, kick khỏi room call và hạn chế 5 phút (lần 1) / 1 tuần (lần 2)."""
+    guild = member.guild
+    key = (guild.id, member.id)
+    now = datetime.now(timezone.utc)
+    now_vn = datetime.now(VN_TZ).strftime("%d/%m/%Y lúc %H:%M:%S")
+
+    last_vp = voice_punish_cooldown.get(key)
+    if last_vp and (now - last_vp).total_seconds() < 5:
+        return
+    voice_punish_cooldown[key] = now
+
+    if guild.me.top_role <= member.top_role:
+        return
+
+    room_name = member.voice.channel.name if member.voice and member.voice.channel else "Phòng call"
+
+    # 1. Mute mic, mute loa & Kick khỏi room call ngay lập tức
+    try:
+        if member.voice and member.voice.channel:
+            await member.edit(mute=True, deafen=True, reason=f"[Voice-Security] {reason}")
+            await member.move_to(None, reason=f"[Voice-Security] {reason}")
+    except Exception as e:
+        print(f"Lỗi xử lý voice {member}: {e}")
+
+    # 2. Hạn chế (Timeout): Lần 1 = 5 phút, Lần 2 trở lên = 1 tuần
+    voice_violations[key] += 1
+    count = voice_violations[key]
+
+    if count == 1:
+        duration = timedelta(minutes=5)
+        duration_label = "5 phút"
+    else:
+        duration = timedelta(weeks=1)
+        duration_label = "1 tuần (7 ngày)"
+
+    try:
+        await member.timeout(duration, reason=f"[Voice-Security] {reason} (Lần {count})")
+        try:
+            await member.send(
+                f"🔇 Bạn đã bị **MUTE MIC, MUTE LOA, KICK KHỎI PHÒNG CALL** và **HẠN CHẾ {duration_label}** tại **{guild.name}**.\n"
+                f"• **Lý do:** {reason}\n"
+                f"• **Vi phạm lần:** {count} (Lần 1: 5 phút | Lần 2: 1 tuần)\n"
+                f"• **Thời gian:** {now_vn}"
+            )
+        except Exception:
+            pass
+    except Exception as e:
+        print(f"Không thể timeout voice spammer {member}: {e}")
+
+    log_embed = discord.Embed(
+        title="🎙️ XỬ LÝ SPAM ÂM THANH / PHÒNG CALL",
+        description=(
+            f"👤 **Thành viên:** {member.mention} (`{member.id}`)\n"
+            f"🔊 **Phòng call:** `{room_name}`\n"
+            f"⚠️ **Vi phạm:** {reason}\n"
+            f"⚖️ **Hình phạt:** Mute Mic + Mute Loa + Kick Call & **Hạn chế {duration_label}** (Lần {count})"
+        ),
+        color=discord.Color.red() if count == 1 else discord.Color.dark_red()
+    )
+    log_embed.set_footer(text=f"Voice Security 24/7 • {now_vn}")
+    await send_security_log(guild, log_embed)
+
+
+@bot.event
+async def on_voice_channel_effect(effect: discord.VoiceChannelEffect):
+    """Tự động bắt spam Soundboard (quack, airhorn, vine boom...) trong phòng call (discord.py >= 2.5)."""
+    if not effect.guild or not effect.is_sound():
+        return
+
+    member = effect.user
+    if not isinstance(member, discord.Member):
+        member = effect.guild.get_member(effect.user.id)
+    if not member or member.bot or is_immune(member):
+        return
+
+    now = datetime.now(timezone.utc)
+    key = (effect.guild.id, member.id)
+    soundboard_spam[key].append(now)
+
+    recent = [t for t in soundboard_spam[key] if (now - t).total_seconds() <= SOUNDBOARD_SPAM_WINDOW]
+    if len(recent) >= SOUNDBOARD_SPAM_THRESHOLD:
+        soundboard_spam[key].clear()
+        await punish_voice_spammer(
+            member,
+            f"Spam âm thanh Soundboard liên tục ({len(recent)} lần/{SOUNDBOARD_SPAM_WINDOW}s)"
+        )
+
+
+@bot.event
+async def on_voice_state_update(member: discord.Member, before: discord.VoiceState, after: discord.VoiceState):
+    """Auto-watch phòng call 24/7 và bắt spam vào/ra phòng hoặc bật/tắt mic-loa liên tục."""
+    if not member.guild:
+        return
+
+    # Cập nhật phòng call cho bot tự động canh gác
+    if member.id != bot.user.id:
+        await manage_voice_watcher(member.guild)
+
+    if member.bot or is_immune(member) or after.channel is None:
+        return
+
+    is_suspicious_event = (
+        before.channel != after.channel
+        or before.self_mute != after.self_mute
+        or before.self_deaf != after.self_deaf
+        or before.self_stream != after.self_stream
+        or before.self_video != after.self_video
+    )
+    if not is_suspicious_event:
+        return
+
+    now = datetime.now(timezone.utc)
+    key = (member.guild.id, member.id)
+    voice_spam_actions[key].append(now)
+
+    recent = [t for t in voice_spam_actions[key] if (now - t).total_seconds() <= VOICE_SPAM_WINDOW]
+    if len(recent) >= VOICE_SPAM_THRESHOLD:
+        voice_spam_actions[key].clear()
+        await punish_voice_spammer(
+            member,
+            f"Spam vào/ra phòng call hoặc bật/tắt mic liên tục ({len(recent)} lần/{VOICE_SPAM_WINDOW}s)"
+        )
+
+
+# ==========================================
 # HỆ THỐNG ANTI-NUKE (CHỐNG PHÁ HOẠI NỘI BỘ)
 # ==========================================
 
@@ -521,6 +693,8 @@ async def on_webhooks_update(channel):
 @bot.event
 async def on_ready():
     print(f"Bot An Ninh Cấp Cao đã đăng nhập: {bot.user}")
+    for guild in bot.guilds:
+        await manage_voice_watcher(guild)
 
 
 @bot.event
@@ -579,8 +753,10 @@ async def set_log(ctx):
 @commands.has_permissions(administrator=True)
 async def reset_warn(ctx, member: discord.Member):
     user_violations.pop((ctx.guild.id, member.id), None)
+    voice_violations.pop((ctx.guild.id, member.id), None)
     punishment_cooldown.pop((ctx.guild.id, member.id), None)
-    await ctx.send(f"✅ Đã xóa toàn bộ lịch sử vi phạm cho {member.mention}.")
+    voice_punish_cooldown.pop((ctx.guild.id, member.id), None)
+    await ctx.send(f"✅ Đã xóa toàn bộ lịch sử vi phạm (chat & voice) cho {member.mention}.")
 
 
 @bot.command(name="unmute")
@@ -588,9 +764,22 @@ async def reset_warn(ctx, member: discord.Member):
 async def unmute_member(ctx, member: discord.Member):
     try:
         await member.timeout(None, reason=f"Được gỡ mute bởi {ctx.author}")
-        await ctx.send(f"🔊 Đã gỡ mute cho {member.mention}.")
+        await ctx.send(f"🔊 Đã gỡ hạn chế (timeout) cho {member.mention}.")
     except Exception as e:
         await ctx.send(f"❌ Không thể gỡ mute: `{e}`")
+
+
+@bot.command(name="vunmute")
+@commands.has_permissions(mute_members=True)
+async def voice_unmute(ctx, member: discord.Member):
+    if not member.voice or not member.voice.channel:
+        await ctx.send("❌ Thành viên phải đang ở trong phòng call để bot gỡ Mute Mic & Loa.")
+        return
+    try:
+        await member.edit(mute=False, deafen=False, reason=f"Gỡ Voice Mute bởi {ctx.author}")
+        await ctx.send(f"🔊 Đã gỡ **Mute Mic & Mute Loa** cho {member.mention}.")
+    except Exception as e:
+        await ctx.send(f"❌ Không thể gỡ Voice Mute: `{e}`")
 
 
 @bot.command(name="lock")
@@ -671,6 +860,7 @@ async def security_status(ctx):
         title="🛡️ TRẠNG THÁI AN NINH MÁY CHỦ",
         description=(
             f"• **Anti-Spam / Anti-Profanity / Anti-Phishing:** 🟢 Đang hoạt động\n"
+            f"• **An ninh Voice & Soundboard (24/7 Auto):** 🟢 Đang hoạt động\n"
             f"• **Anti-Nuke (Chống phá kênh/role/ban):** 🟢 Đang hoạt động\n"
             f"• **Chế độ Anti-Raid:** {raid_active}\n"
             f"• **Kênh Security Log:** {log_text}"
@@ -713,7 +903,6 @@ async def on_member_join(member: discord.Member):
         )
         await send_security_log(guild, alert)
 
-    # Không gửi DM khi kick trong lúc Anti-Raid để tránh dính Rate Limit DM của Discord
     account_age_days = (now - member.created_at).days
     if is_raid_mode(guild.id) and account_age_days < MIN_ACCOUNT_AGE_DAYS:
         try:
