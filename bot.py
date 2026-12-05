@@ -1,6 +1,7 @@
 import discord
 from discord.ext import commands
 import asyncio
+import json
 import re
 import unicodedata
 from collections import defaultdict, deque
@@ -123,8 +124,8 @@ ANTI_NUKE_THRESHOLD = 3          # >= 3 hành động xóa kênh/role/ban trong 
 ANTI_NUKE_WINDOW = 20
 
 # An ninh Voice & Soundboard (Call)
-SOUNDBOARD_SPAM_WINDOW = 8       # Khung thời gian đếm spam Soundboard (giây)
-SOUNDBOARD_SPAM_THRESHOLD = 3    # >= 3 âm thanh Soundboard trong 8s -> Xử lý ngay
+SOUNDBOARD_SPAM_WINDOW = 10      # Khung thời gian đếm spam Soundboard (giây)
+SOUNDBOARD_SPAM_THRESHOLD = 3    # >= 3 âm thanh Soundboard trong 10s -> Xử lý ngay
 VOICE_SPAM_WINDOW = 10           # Khung thời gian đếm spam nhảy phòng / bật-tắt mic
 VOICE_SPAM_THRESHOLD = 4         # >= 4 lần trong 10s -> Xử lý ngay
 
@@ -133,7 +134,7 @@ intents.members = True
 intents.message_content = True
 intents.voice_states = True
 
-bot = commands.Bot(command_prefix="!", intents=intents)
+bot = commands.Bot(command_prefix="!", intents=intents, enable_debug_events=True)
 
 welcome_channels = {}
 goodbye_channels = {}
@@ -437,13 +438,12 @@ async def apply_punishment(message: discord.Message, severity: str, reason: str)
 # ==========================================
 
 async def manage_voice_watcher(guild: discord.Guild):
-    """Tự động vào phòng call đang có người (self-mute & self-deaf) để bắt spam Soundboard 24/7."""
+    """Tự động vào phòng call đang có người (self_mute=True, self_deaf=False) để bắt Soundboard 24/7."""
     if guild.id in manual_voice_paused:
         return
 
     voice_client = guild.voice_client
 
-    # Nếu đang ghim thủ công bằng !join và phòng đó vẫn còn người -> giữ nguyên
     pinned_id = manual_voice_room.get(guild.id)
     if pinned_id:
         pinned_ch = guild.get_channel(pinned_id)
@@ -472,14 +472,14 @@ async def manage_voice_watcher(guild: discord.Guild):
         if voice_client.channel != target_room:
             try:
                 await voice_client.move_to(target_room)
-                await guild.change_voice_state(channel=target_room, self_mute=True, self_deaf=True)
+                await guild.change_voice_state(channel=target_room, self_mute=True, self_deaf=False)
             except Exception:
                 pass
     else:
         try:
-            await target_room.connect(self_mute=True, self_deaf=True)
+            await target_room.connect(self_mute=True, self_deaf=False)
         except Exception as e:
-            print(f"Không thể vào voice {target_room.name} (cần cài PyNaCl): {e}")
+            print(f"Không thể vào voice {target_room.name}: {e}")
 
 
 async def punish_voice_spammer(member: discord.Member, reason: str):
@@ -495,6 +495,7 @@ async def punish_voice_spammer(member: discord.Member, reason: str):
     voice_punish_cooldown[key] = now
 
     if guild.me.top_role <= member.top_role:
+        print(f"Không thể xử lý {member}: Role bot thấp hơn hoặc bằng role thành viên.")
         return
 
     room_name = member.voice.channel.name if member.voice and member.voice.channel else "Phòng call"
@@ -504,7 +505,7 @@ async def punish_voice_spammer(member: discord.Member, reason: str):
             await member.edit(mute=True, deafen=True, reason=f"[Voice-Security] {reason}")
             await member.move_to(None, reason=f"[Voice-Security] {reason}")
     except Exception as e:
-        print(f"Lỗi xử lý voice {member}: {e}")
+        print(f"Lỗi mute/kick voice {member}: {e}")
 
     voice_violations[key] += 1
     count = voice_violations[key]
@@ -545,22 +546,47 @@ async def punish_voice_spammer(member: discord.Member, reason: str):
 
 
 @bot.event
-async def on_voice_channel_effect(effect: discord.VoiceChannelEffect):
-    """Tự động bắt spam Soundboard (quack, airhorn, vine boom...) trong phòng call (discord.py >= 2.5)."""
-    if not effect.guild or not effect.is_sound():
+async def on_socket_raw_receive(msg):
+    """Bắt trực tiếp mọi gói tin Soundboard (kể cả âm thanh từ máy chủ khác) qua Gateway."""
+    if not isinstance(msg, str) or "VOICE_CHANNEL_EFFECT_SEND" not in msg:
         return
 
-    member = effect.user
-    if not isinstance(member, discord.Member):
-        member = effect.guild.get_member(effect.user.id)
+    try:
+        payload = json.loads(msg)
+    except Exception:
+        return
+
+    if payload.get("t") != "VOICE_CHANNEL_EFFECT_SEND":
+        return
+
+    data = payload.get("d") or {}
+    # Mọi âm thanh Soundboard (mặc định, nội bộ, máy chủ khác) đều có sound_id
+    if data.get("sound_id") is None:
+        return
+
+    guild_id = int(data.get("guild_id", 0))
+    user_id = int(data.get("user_id", 0))
+    guild = bot.get_guild(guild_id)
+    if not guild or not user_id:
+        return
+
+    member = guild.get_member(user_id)
+    if member is None:
+        try:
+            member = await guild.fetch_member(user_id)
+        except Exception:
+            return
+
     if not member or member.bot or is_immune(member):
         return
 
     now = datetime.now(timezone.utc)
-    key = (effect.guild.id, member.id)
+    key = (guild_id, user_id)
     soundboard_spam[key].append(now)
 
     recent = [t for t in soundboard_spam[key] if (now - t).total_seconds() <= SOUNDBOARD_SPAM_WINDOW]
+    print(f"[Soundboard] {member} phát âm thanh ({len(recent)}/{SOUNDBOARD_SPAM_THRESHOLD})")
+
     if len(recent) >= SOUNDBOARD_SPAM_THRESHOLD:
         soundboard_spam[key].clear()
         await punish_voice_spammer(
@@ -756,12 +782,12 @@ async def join_voice(ctx):
     try:
         if ctx.guild.voice_client and ctx.guild.voice_client.is_connected():
             await ctx.guild.voice_client.move_to(channel)
-            await ctx.guild.change_voice_state(channel=channel, self_mute=True, self_deaf=True)
+            await ctx.guild.change_voice_state(channel=channel, self_mute=True, self_deaf=False)
         else:
-            await channel.connect(self_mute=True, self_deaf=True)
+            await channel.connect(self_mute=True, self_deaf=False)
         await ctx.send(f"🎙️ Bot đã vào canh phòng **{channel.name}**!")
     except Exception as e:
-        await ctx.send(f"❌ Không thể vào phòng call (kiểm tra quyền Connect hoặc thư viện `PyNaCl`): `{e}`")
+        await ctx.send(f"❌ Không thể vào phòng call: `{e}`")
 
 
 @bot.command(name="leave")
