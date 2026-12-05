@@ -93,7 +93,7 @@ TOKEN = os.getenv("DISCORD_TOKEN")
 WELCOME_CHANNEL_ID = 1379468628549963899
 GOODBYE_CHANNEL_ID = 1449415666233774102
 SECURITY_LOG_CHANNEL_ID = None  # NÊN điền trực tiếp ID kênh log vào đây để không mất khi Render restart
-LIST_MUSIC_CHANNEL_ID = None    # Có thể điền ID kênh List Music hoặc để None (bot tự tìm tên kênh có "List Music")
+LIST_MUSIC_CHANNEL_ID = 1536034205799284746   # Có thể điền ID kênh List Music hoặc để None (bot tự tìm tên kênh có "List Music")
 
 # --- CẤU HÌNH MIỄN NHIỄM ---
 IMMUNE_ROLE_NAMES = {
