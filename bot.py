@@ -93,7 +93,8 @@ TOKEN = os.getenv("DISCORD_TOKEN")
 WELCOME_CHANNEL_ID = 1379468628549963899
 GOODBYE_CHANNEL_ID = 1449415666233774102
 SECURITY_LOG_CHANNEL_ID = None  # NÊN điền trực tiếp ID kênh log vào đây để không mất khi Render restart
-LIST_MUSIC_CHANNEL_ID = 1536034205799284746   # Có thể điền ID kênh List Music hoặc để None (bot tự tìm tên kênh có "List Music")
+LIST_MUSIC_CHANNEL_ID = 1536034205799284746
+MEMBER_COUNT_CHANNEL_ID = None  # Có thể điền ID kênh thoại "Members: ..." hoặc để None (bot tự tìm kênh bắt đầu bằng "Members:")
 
 # --- CẤU HÌNH MIỄN NHIỄM ---
 IMMUNE_ROLE_NAMES = {
@@ -215,7 +216,12 @@ welcome_channels = {}
 goodbye_channels = {}
 log_channels = {}
 list_music_channels = {}
+member_count_channels = {}
 raid_mode_guilds = {}
+
+# Chống Rate Limit khi đổi tên kênh Members (Discord giới hạn 2 lần / 10 phút / kênh)
+last_member_count_edit = {}      # {guild_id: datetime}
+pending_member_count_tasks = {}  # {guild_id: asyncio.Task}
 
 # Điều phối Voice Watcher & Hàng chờ nhạc
 manual_voice_room = {}           # {guild_id: channel_id}
@@ -238,6 +244,64 @@ voice_violations = defaultdict(int)
 punishment_cooldown = {}         # {(guild_id, user_id): datetime}
 anti_nuke_cooldown = {}          # {(guild_id, actor_id): datetime}
 voice_punish_cooldown = {}       # {(guild_id, user_id): datetime}
+
+
+# ==========================================
+# HÀM AUTO CẬP NHẬT SỐ THÀNH VIÊN (MEMBERS COUNT)
+# ==========================================
+
+def find_member_count_channel(guild: discord.Guild):
+    """Tìm kênh đếm thành viên theo ID cấu hình hoặc tự nhận diện kênh thoại bắt đầu bằng 'Members:'."""
+    cid = member_count_channels.get(guild.id, MEMBER_COUNT_CHANNEL_ID)
+    if cid:
+        ch = guild.get_channel(cid)
+        if ch:
+            return ch
+
+    for vc in guild.voice_channels:
+        norm = unicodedata.normalize("NFKC", vc.name).strip().lower()
+        if norm.startswith("members:"):
+            return vc
+    return None
+
+
+async def update_member_count_channel(guild: discord.Guild, force: bool = False):
+    """Cập nhật tên kênh Members: <số> ngay lập tức, có chống Rate Limit khi nhiều người vào/ra cùng lúc."""
+    ch = find_member_count_channel(guild)
+    if not ch:
+        return
+
+    count = guild.member_count if guild.member_count is not None else len(guild.members)
+    target_name = f"Members: {count}"
+    if ch.name == target_name:
+        return
+
+    now = datetime.now(timezone.utc)
+    last_edit = last_member_count_edit.get(guild.id)
+
+    # Nếu chưa qua 300 giây (5 phút) từ lần đổi tên trước và không ép buộc -> hẹn giờ cập nhật nốt
+    if not force and last_edit and (now - last_edit).total_seconds() < 300:
+        existing_task = pending_member_count_tasks.get(guild.id)
+        if existing_task and not existing_task.done():
+            return
+
+        wait_seconds = 305 - (now - last_edit).total_seconds()
+
+        async def _deferred_update():
+            try:
+                await asyncio.sleep(max(1, wait_seconds))
+                await update_member_count_channel(guild, force=True)
+            except asyncio.CancelledError:
+                pass
+
+        pending_member_count_tasks[guild.id] = asyncio.create_task(_deferred_update())
+        return
+
+    try:
+        last_member_count_edit[guild.id] = now
+        await ch.edit(name=target_name, reason="Auto cập nhật số thành viên")
+    except Exception as e:
+        print(f"Không thể cập nhật kênh Members ở {guild.name}: {e}")
 
 
 # ==========================================
@@ -517,7 +581,6 @@ async def apply_punishment(message: discord.Message, severity: str, reason: str)
 # ==========================================
 
 def find_list_music_channel(guild: discord.Guild):
-    """Tìm kênh List Music theo ID cấu hình hoặc tự nhận diện tên kênh chứa 'list' và 'music'."""
     cid = list_music_channels.get(guild.id, LIST_MUSIC_CHANNEL_ID)
     if cid:
         ch = guild.get_channel(cid)
@@ -532,7 +595,6 @@ def find_list_music_channel(guild: discord.Guild):
 
 
 async def collect_list_music_tracks(list_channel: discord.TextChannel, requester: discord.Member, notify_channel) -> list:
-    """Đọc toàn bộ link nhạc trong kênh List Music (từ trên xuống dưới), giữ nguyên thứ tự."""
     urls = []
     seen = set()
 
@@ -547,7 +609,6 @@ async def collect_list_music_tracks(list_channel: discord.TextChannel, requester
     tracks = []
     for url in urls:
         lower_url = url.lower()
-        # Nếu là link playlist / set -> mở rộng danh sách bài
         if "/sets/" in lower_url or "list=" in lower_url or "/playlist" in lower_url:
             try:
                 expanded = await asyncio.to_thread(extract_tracks_fast, url)
@@ -574,7 +635,6 @@ async def collect_list_music_tracks(list_channel: discord.TextChannel, requester
 
 
 async def start_list_music_playback(guild: discord.Guild, voice_channel, notify_channel, requester: discord.Member, shuffle_mode: bool):
-    """Lấy toàn bộ nhạc trong kênh List Music và phát (Random hoặc Theo thứ tự)."""
     list_channel = find_list_music_channel(guild)
     if not list_channel:
         await notify_channel.send("❌ Không tìm thấy kênh **List Music** (hãy dùng `!setlistmusic` tại kênh lưu nhạc).")
@@ -618,7 +678,6 @@ async def start_list_music_playback(guild: discord.Guild, voice_channel, notify_
 
 
 class ListMusicPromptView(discord.ui.View):
-    """Nút chọn phát nhạc từ kênh List Music (Random hoặc Theo thứ tự)."""
     def __init__(self, show_cancel: bool = False):
         super().__init__(timeout=300)
         if not show_cancel:
@@ -727,7 +786,6 @@ def fetch_oembed_title(oembed_endpoint: str, target_url: str) -> str:
 
 
 def resolve_single_stream(url: str, fallback_title: str = "") -> dict:
-    """Lấy stream URL trực tiếp cho 1 bài hát; fallback SoundCloud nếu YouTube chặn IP."""
     lower_url = url.lower()
     note = ""
 
@@ -775,7 +833,6 @@ def resolve_single_stream(url: str, fallback_title: str = "") -> dict:
 
 
 def extract_tracks_fast(url: str) -> list:
-    """Quét nhanh link đơn hoặc cả Playlist/Set (extract_flat)."""
     lower_url = url.lower()
 
     if "spotify.com" in lower_url:
@@ -827,7 +884,6 @@ def format_duration(seconds: int) -> str:
 
 
 async def prefetch_next_track(guild_id: int):
-    """Tải trước stream URL của bài tiếp theo trong lúc bài hiện tại đang phát."""
     queue = music_queues.get(guild_id)
     if not queue:
         return
@@ -849,7 +905,6 @@ async def prefetch_next_track(guild_id: int):
 
 
 async def play_next_in_queue(guild: discord.Guild):
-    """Phát bài tiếp theo trong hàng chờ; tự bỏ qua bài lỗi và hỏi phát List Music khi hết nhạc."""
     voice_client = guild.voice_client
     if not voice_client or not voice_client.is_connected():
         music_queues[guild.id].clear()
@@ -919,14 +974,12 @@ async def play_next_in_queue(guild: discord.Guild):
             asyncio.create_task(prefetch_next_track(guild.id))
         return
 
-    # Hết toàn bộ hàng chờ
     current_tracks.pop(guild.id, None)
     try:
         await guild.change_voice_state(channel=voice_client.channel, self_mute=True, self_deaf=False)
     except Exception:
         pass
 
-    # Nếu vừa phát xong nhạc gửi trực tiếp trong phòng -> hỏi có muốn phát nhạc từ kênh List Music không
     notify_ch = last_music_text_channel.get(guild.id) or (last_played.get("text_channel") if last_played else None)
     list_ch = find_list_music_channel(guild)
     has_humans = voice_client.channel and any(not m.bot for m in voice_client.channel.members)
@@ -944,7 +997,6 @@ async def play_next_in_queue(guild: discord.Guild):
 
 
 async def handle_music_link(message: discord.Message, url: str):
-    """Tự động xử lý link bài đơn hoặc cả Playlist/Set dán vào chat phòng call."""
     guild = message.guild
     target_vc = message.channel
     manual_voice_paused.discard(guild.id)
@@ -1013,9 +1065,10 @@ async def manage_voice_watcher(guild: discord.Guild):
         else:
             manual_voice_room.pop(guild.id, None)
 
+    member_count_ch = find_member_count_channel(guild)
     active_rooms = [
         vc for vc in guild.voice_channels
-        if any(not m.bot for m in vc.members)
+        if vc != member_count_ch and any(not m.bot for m in vc.members)
     ]
 
     if not active_rooms:
@@ -1293,6 +1346,7 @@ async def on_webhooks_update(channel):
 async def on_ready():
     print(f"Bot An Ninh Cấp Cao & Phát Nhạc đã đăng nhập: {bot.user}")
     for guild in bot.guilds:
+        await update_member_count_channel(guild, force=True)
         await manage_voice_watcher(guild)
 
 
@@ -1333,6 +1387,26 @@ async def on_message_edit(before: discord.Message, after: discord.Message):
 # ==========================================
 # LỆNH PHÁT NHẠC, LIST MUSIC & QUẢN TRỊ AN NINH
 # ==========================================
+
+@bot.command(name="setmembercount")
+@commands.has_permissions(administrator=True)
+async def set_member_count(ctx, channel: discord.VoiceChannel = None):
+    """Chỉ định kênh thoại hiển thị số thành viên (mặc định tự tìm kênh 'Members: ...')."""
+    target = channel or find_member_count_channel(ctx.guild)
+    if not target:
+        await ctx.send("❌ Hãy truyền kênh thoại vào lệnh, ví dụ: `!setmembercount #Members: 268` hoặc truyền ID kênh.")
+        return
+    member_count_channels[ctx.guild.id] = target.id
+    await update_member_count_channel(ctx.guild, force=True)
+    await ctx.send(f"✅ Đã đặt kênh **{target.name}** làm kênh đếm thành viên trực tiếp!")
+
+
+@bot.command(name="updatemembers")
+@commands.has_permissions(administrator=True)
+async def force_update_members(ctx):
+    await update_member_count_channel(ctx.guild, force=True)
+    await ctx.send("✅ Đã cập nhật lại số thành viên!")
+
 
 @bot.command(name="list")
 async def play_list_music(ctx):
@@ -1578,6 +1652,8 @@ async def security_status(ctx):
     log_text = f"<#{log_id}>" if log_id else "Chưa cấu hình (dùng `!setlog`)"
     list_ch = find_list_music_channel(ctx.guild)
     list_text = list_ch.mention if list_ch else "Chưa tìm thấy (dùng `!setlistmusic`)"
+    mc_ch = find_member_count_channel(ctx.guild)
+    mc_text = f"`{mc_ch.name}`" if mc_ch else "Chưa tìm thấy (dùng `!setmembercount`)"
     embed = discord.Embed(
         title="🛡️ TRẠNG THÁI AN NINH MÁY CHỦ",
         description=(
@@ -1585,6 +1661,7 @@ async def security_status(ctx):
             f"• **An ninh Voice & Soundboard (24/7 Auto):** 🟢 Đang hoạt động\n"
             f"• **Auto Phát Nhạc & Playlist (YT/SC/Spotify):** 🟢 Sẵn sàng\n"
             f"• **Kênh List Music:** {list_text}\n"
+            f"• **Kênh Đếm Thành Viên:** {mc_text}\n"
             f"• **Anti-Nuke (Chống phá kênh/role/ban):** 🟢 Đang hoạt động\n"
             f"• **Chế độ Anti-Raid:** {raid_active}\n"
             f"• **Kênh Security Log:** {log_text}"
@@ -1611,6 +1688,7 @@ async def on_member_join(member: discord.Member):
             color=discord.Color.gold()
         )
         await send_security_log(guild, embed)
+        await update_member_count_channel(guild)
         return
 
     join_timestamps[guild.id].append(now)
@@ -1641,6 +1719,9 @@ async def on_member_join(member: discord.Member):
         except Exception:
             pass
 
+    # Cập nhật số thành viên trực tiếp
+    await update_member_count_channel(guild)
+
     channel_id = welcome_channels.get(guild.id, WELCOME_CHANNEL_ID)
     channel = guild.get_channel(channel_id)
     if channel:
@@ -1667,6 +1748,9 @@ async def on_member_join(member: discord.Member):
 
 @bot.event
 async def on_member_remove(member: discord.Member):
+    # Cập nhật số thành viên trực tiếp
+    await update_member_count_channel(member.guild)
+
     channel_id = goodbye_channels.get(member.guild.id, GOODBYE_CHANNEL_ID)
     channel = member.guild.get_channel(channel_id)
 
