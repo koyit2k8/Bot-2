@@ -41,17 +41,12 @@ if not FFMPEG_EXECUTABLE:
         FFMPEG_EXECUTABLE = "ffmpeg"
 
 YTDL_OPTIONS = {
-    "format": "bestaudio/best",
+    "format": "bestaudio[protocol!*=m3u8]/bestaudio/best",
     "noplaylist": True,
     "quiet": True,
     "no_warnings": True,
     "default_search": "ytsearch",
     "source_address": "0.0.0.0",
-}
-
-FFMPEG_OPTIONS = {
-    "before_options": "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5",
-    "options": "-vn",
 }
 
 ytdl = yt_dlp.YoutubeDL(YTDL_OPTIONS)
@@ -538,7 +533,6 @@ async def play_next_in_queue(guild: discord.Guild):
 
     if not music_queues[guild.id]:
         current_tracks.pop(guild.id, None)
-        # Hết nhạc -> bật lại tự tắt mic cho bot khi đứng canh phòng
         try:
             await guild.change_voice_state(channel=voice_client.channel, self_mute=True, self_deaf=False)
         except Exception:
@@ -548,7 +542,6 @@ async def play_next_in_queue(guild: discord.Guild):
     track = music_queues[guild.id].popleft()
     current_tracks[guild.id] = track
 
-    # Đảm bảo bot mở mic để phát nhạc (vẫn giữ self_deaf=False để canh Soundboard)
     try:
         await guild.change_voice_state(channel=voice_client.channel, self_mute=False, self_deaf=False)
     except Exception:
@@ -563,11 +556,16 @@ async def play_next_in_queue(guild: discord.Guild):
         except Exception:
             pass
 
-    source = discord.FFmpegPCMAudio(
+    is_hls = ".m3u8" in track["stream_url"]
+    before_opts = "" if is_hls else "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
+
+    raw_source = discord.FFmpegPCMAudio(
         track["stream_url"],
         executable=FFMPEG_EXECUTABLE,
-        **FFMPEG_OPTIONS
+        before_options=before_opts,
+        options="-vn"
     )
+    source = discord.PCMVolumeTransformer(raw_source, volume=0.8)
     voice_client.play(source, after=after_playing)
 
     embed = discord.Embed(
@@ -631,11 +629,9 @@ async def manage_voice_watcher(guild: discord.Guild):
 
     voice_client = guild.voice_client
 
-    # Nếu bot đang phát nhạc / tạm dừng nhạc hoặc còn bài trong hàng chờ -> KHÔNG tự chuyển phòng
     if voice_client and (voice_client.is_playing() or voice_client.is_paused() or music_queues[guild.id]):
         if voice_client.channel and any(not m.bot for m in voice_client.channel.members):
             return
-        # Nếu mọi người trong phòng đang nghe nhạc rời hết -> dừng nhạc & dọn hàng chờ
         music_queues[guild.id].clear()
         current_tracks.pop(guild.id, None)
         voice_client.stop()
@@ -937,14 +933,12 @@ async def on_message(message: discord.Message):
     if message.guild is None or message.author.bot:
         return
 
-    # 1. Kiểm tra an ninh tin nhắn (trừ các role miễn nhiễm)
     if isinstance(message.author, discord.Member) and not is_immune(message.author):
         severity, reason = check_message_violation(message)
         if severity:
             await apply_punishment(message, severity, reason)
             return
 
-    # 2. Nếu gửi link nhạc vào phần chat của phòng Voice/Stage -> Tự động vào phát nhạc
     if isinstance(message.channel, (discord.VoiceChannel, discord.StageChannel)):
         if not message.content.startswith("!"):
             match = MUSIC_URL_REGEX.search(message.content or "")
