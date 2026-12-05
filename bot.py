@@ -40,6 +40,16 @@ if not FFMPEG_EXECUTABLE:
     except ImportError:
         FFMPEG_EXECUTABLE = "ffmpeg"
 
+# Hỗ trợ YouTube Cookies qua biến môi trường YOUTUBE_COOKIES trên Render (nếu có)
+COOKIE_FILE_PATH = None
+env_cookies = os.getenv("YOUTUBE_COOKIES")
+if env_cookies and env_cookies.strip():
+    COOKIE_FILE_PATH = "/tmp/yt_cookies.txt"
+    with open(COOKIE_FILE_PATH, "w", encoding="utf-8") as f:
+        f.write(env_cookies.strip())
+elif os.path.exists("cookies.txt"):
+    COOKIE_FILE_PATH = "cookies.txt"
+
 YTDL_OPTIONS = {
     "format": "bestaudio[protocol!*=m3u8]/bestaudio/best",
     "noplaylist": True,
@@ -47,7 +57,14 @@ YTDL_OPTIONS = {
     "no_warnings": True,
     "default_search": "ytsearch",
     "source_address": "0.0.0.0",
+    "extractor_args": {
+        "youtube": {
+            "player_client": ["android_vr", "tv", "web"]
+        }
+    },
 }
+if COOKIE_FILE_PATH:
+    YTDL_OPTIONS["cookiefile"] = COOKIE_FILE_PATH
 
 ytdl = yt_dlp.YoutubeDL(YTDL_OPTIONS)
 
@@ -482,25 +499,55 @@ async def apply_punishment(message: discord.Message, severity: str, reason: str)
 # HỆ THỐNG PHÁT NHẠC TỰ ĐỘNG (YOUTUBE / SOUNDCLOUD / SPOTIFY)
 # ==========================================
 
-def get_spotify_search_query(url: str) -> str:
-    """Lấy tên bài hát + nghệ sĩ từ link Spotify qua oEmbed để tìm phát trên YouTube."""
-    oembed_url = f"https://open.spotify.com/oembed?url={urllib.request.quote(url, safe='')}"
-    req = urllib.request.Request(oembed_url, headers={"User-Agent": "Mozilla/5.0"})
+def fetch_oembed_title(oembed_endpoint: str, target_url: str) -> str:
+    """Lấy tên bài hát từ oEmbed API (không bị chặn bởi IP Render)."""
+    req_url = f"{oembed_endpoint}?url={urllib.request.quote(target_url, safe='')}&format=json"
+    req = urllib.request.Request(req_url, headers={"User-Agent": "Mozilla/5.0"})
     with urllib.request.urlopen(req, timeout=8) as resp:
         data = json.loads(resp.read().decode("utf-8"))
-        title = data.get("title", "").strip()
-        if title:
-            return f"ytsearch1:{title}"
-    raise ValueError("Không thể đọc thông tin bài hát từ link Spotify này.")
+        return data.get("title", "").strip()
+
+
+def clean_youtube_url(url: str) -> str:
+    """Rút gọn link YouTube có playlist/radio về link video gốc."""
+    match = re.search(r"(?:v=|youtu\.be/)([a-zA-Z0-9_-]{11})", url)
+    if match:
+        return f"https://www.youtube.com/watch?v={match.group(1)}"
+    return url
 
 
 def extract_track_info(url: str) -> dict:
-    """Trích xuất luồng âm thanh (chạy trong thread riêng để không block bot)."""
-    query = url
-    if "spotify.com" in url.lower():
-        query = get_spotify_search_query(url)
+    """Trích xuất luồng âm thanh; tự động fallback sang SoundCloud nếu YouTube chặn IP Render."""
+    lower_url = url.lower()
+    note = ""
 
-    info = ytdl.extract_info(query, download=False)
+    if "spotify.com" in lower_url:
+        title = fetch_oembed_title("https://open.spotify.com/oembed", url)
+        if not title:
+            raise ValueError("Không thể đọc tên bài hát từ link Spotify này.")
+        try:
+            info = ytdl.extract_info(f"ytsearch1:{title}", download=False)
+        except Exception:
+            info = ytdl.extract_info(f"scsearch1:{title}", download=False)
+            note = " (tìm qua SoundCloud)"
+    elif "youtube.com" in lower_url or "youtu.be" in lower_url:
+        clean_url = clean_youtube_url(url)
+        try:
+            info = ytdl.extract_info(clean_url, download=False)
+        except Exception as yt_err:
+            # Nếu YouTube chặn IP cloud -> lấy tên bài từ YouTube oEmbed rồi phát bản trên SoundCloud
+            title = ""
+            try:
+                title = fetch_oembed_title("https://www.youtube.com/oembed", clean_url)
+            except Exception:
+                pass
+            if not title:
+                raise yt_err
+            info = ytdl.extract_info(f"scsearch1:{title}", download=False)
+            note = " (YouTube chặn IP Render → tự động phát từ SoundCloud)"
+    else:
+        info = ytdl.extract_info(url, download=False)
+
     if "entries" in info:
         entries = [e for e in info["entries"] if e]
         if not entries:
@@ -508,7 +555,7 @@ def extract_track_info(url: str) -> dict:
         info = entries[0]
 
     return {
-        "title": info.get("title", "Bài hát không rõ tên"),
+        "title": info.get("title", "Bài hát không rõ tên") + note,
         "stream_url": info["url"],
         "webpage_url": info.get("webpage_url", url),
         "duration": info.get("duration") or 0,
