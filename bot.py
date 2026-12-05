@@ -45,19 +45,57 @@ IMMUNE_ROLE_NAMES = {
     "STAFF",
     "NGƯỜI PHÁN XỬ INF",
 }
+IMMUNE_ROLE_NAMES_LOWER = {name.strip().lower() for name in IMMUNE_ROLE_NAMES}
 
 # --- CẤU HÌNH BỘ LỌC NỘI DUNG ---
 MILD_BAD_WORDS = [
+    # Từ khóa cũ của bạn
     "đm", "sv", "dm", "đkm", "dkm", "vcl", "vl", "cc", "cl", "địt", "dit", "ngu", "dốt", "óc thú", "óc",
     "cặc", "cak", "lồn", "lon", "buồi", "buoi", "đéo", "deo", "vãi lồn",
     "óc chó", "oc cho", "súc vật", "suc vat", "con chó", "ngu vcl", "mẹ mày",
     "bố mày", "fuck", "shit", "bitch", "asshole", "bastard", "dick", "pussy",
+
+    # Chửi thề, viết tắt, teencode tiếng Việt
+    "đmm", "dmm", "đcm", "dcm", "clm", "cmm", "cmnr", "vkl", "vcc", "đếch", "dech",
+    "đĩ", "con đĩ", "thằng đĩ", "cave", "phò", "đồ chó", "chó chết", "chó đẻ", "cho de",
+    "súc sinh", "suc sinh", "mất dạy", "mat day", "vô học", "vo hoc", "rác rưởi", "rac ruoi",
+    "thứ rác", "đần độn", "dan don", "não tàn", "nao tan", "não phẳng", "nao phang",
+    "bại não", "bai nao", "thiểu năng", "thieu nang", "ngáo đá", "ngao da",
+    "trẻ trâu", "tre trau", "sửu nhi", "suu nhi", "thằng ranh", "con ranh",
+    "bố láo", "bo lao", "láo toét", "lao toet", "xạo lồn", "xao lon", "xàm lồn", "xam lon",
+    "hãm lồn", "ham lon", "nứng", "nứng cặc", "nứng lồn", "bú cu", "bu cu", "bú cặc", "bu cac",
+    "mút cặc", "mut cac", "liếm lồn", "liem lon", "đụ", "đụ má", "du ma", "đụ mẹ", "du me",
+    "địt mẹ", "dit me", "địt cụ", "dit cu", "địt bà", "dit ba", "đồ ngu", "ngu học",
+    "ngu ngục", "ngu si", "ngu như chó", "ngu như bò", "mẹ kiếp", "me kiep",
+    "tiên sư", "tien su", "cha mày", "cha may", "cả họ nhà mày", "tổ sư", "to su",
+    "cút đi", "cút mẹ", "cut me", "cút xéo", "biến mẹ", "bien me", "chết mẹ", "chet me",
+    "vãi cặc", "vai cac", "vãi cứt", "ăn cứt", "an cut", "liếm đít",
+
+    # Từ ngữ kích động war, công kích, toxic
+    "gáy đi", "gáy to lên", "sủa đi", "sủa tiếp đi", "sủa to lên", "chó sủa",
+    "cắn đi", "táp đi", "cay cú", "cay à", "cay lắm à", "non lắm", "gà vãi",
+    "phế vật", "phe vat", "đồ phế", "rác server", "server rác", "sv rác",
+    "admin ngu", "ad ngu", "mod ngu", "bot ngu", "lũ ngu", "bọn ngu", "thứ ngu",
+    "lũ chó", "bọn chó", "thằng hèn", "đồ hèn", "bú fame", "bu fame", "bú liếm",
+    "nhục như chó", "nhục nhã", "biến khỏi server",
+
+    # Chửi thề / toxic tiếng Anh
+    "fucker", "fucking", "motherfucker", "bullshit", "son of a bitch",
+    "cunt", "whore", "slut", "retard", "retarded", "idiot", "moron",
+    "dumbass", "stfu", "gtfo", "wtf",
 ]
 
 SEVERE_BAD_WORDS = [
+    # Từ khóa cũ của bạn
     "hiếp dâm", "giết người", "tự tử đi", "ấu dâm", "cp link",
     "free nitro", "claim nitro", "steam gift free", "airdrop crypto",
     "nigger", "nigga", "kys", "kill yourself",
+
+    # Đe dọa bạo lực, phá hoại server, lừa đảo nặng (Ban vĩnh viễn ngay)
+    "cưỡng hiếp", "giết cả nhà", "chém chết", "đâm chết", "chết đi cho rồi",
+    "nhảy lầu đi", "treo cổ đi", "child porn", "doxx", "leak info",
+    "đánh sập server", "nuke server", "raid server", "ddos server",
+    "free robux", "hack discord", "token grabber", "faggot", "go die",
 ]
 
 SEVERE_PATTERNS = [
@@ -120,7 +158,7 @@ def is_immune(member: discord.Member) -> bool:
     if member.guild_permissions.administrator or member.guild_permissions.manage_guild:
         return True
     for role in member.roles:
-        if role.name.strip().lower() in IMMUNE_ROLE_NAMES:
+        if role.name.strip().lower() in IMMUNE_ROLE_NAMES_LOWER:
             return True
     return False
 
@@ -295,8 +333,7 @@ async def apply_punishment(message: discord.Message, severity: str, reason: str)
         if count == 1:
             try:
                 await channel.send(
-                    f"{member.mention} Bình tĩnh đi nào! Nếu chat nữa sẽ bị Block 10 phút",
-                    delete_after=15
+                    f"{member.mention} Bình tĩnh đi nào! Nếu chat nữa sẽ bị Block 10 phút"
                 )
             except Exception:
                 pass
@@ -374,7 +411,7 @@ async def apply_punishment(message: discord.Message, severity: str, reason: str)
     warn_embed.set_footer(text=f"Xử lý tự động • {now_vn}")
 
     try:
-        await channel.send(embed=warn_embed, delete_after=8)
+        await channel.send(embed=warn_embed)
     except Exception:
         pass
 
