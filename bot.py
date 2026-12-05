@@ -2,6 +2,7 @@ import discord
 from discord.ext import commands
 import asyncio
 import json
+import random
 import re
 import shutil
 import unicodedata
@@ -40,7 +41,6 @@ if not FFMPEG_EXECUTABLE:
     except ImportError:
         FFMPEG_EXECUTABLE = "ffmpeg"
 
-# Hỗ trợ YouTube Cookies qua biến môi trường YOUTUBE_COOKIES trên Render (nếu có)
 COOKIE_FILE_PATH = None
 env_cookies = os.getenv("YOUTUBE_COOKIES")
 if env_cookies and env_cookies.strip():
@@ -50,11 +50,12 @@ if env_cookies and env_cookies.strip():
 elif os.path.exists("cookies.txt"):
     COOKIE_FILE_PATH = "cookies.txt"
 
-YTDL_OPTIONS = {
+BASE_YTDL_OPTIONS = {
     "format": "bestaudio[protocol!*=m3u8]/bestaudio/best",
-    "noplaylist": True,
     "quiet": True,
     "no_warnings": True,
+    "ignoreerrors": True,
+    "skip_download": True,
     "default_search": "ytsearch",
     "source_address": "0.0.0.0",
     "extractor_args": {
@@ -64,9 +65,22 @@ YTDL_OPTIONS = {
     },
 }
 if COOKIE_FILE_PATH:
-    YTDL_OPTIONS["cookiefile"] = COOKIE_FILE_PATH
+    BASE_YTDL_OPTIONS["cookiefile"] = COOKIE_FILE_PATH
 
-ytdl = yt_dlp.YoutubeDL(YTDL_OPTIONS)
+YTDL_PLAYLIST_OPTIONS = {
+    **BASE_YTDL_OPTIONS,
+    "noplaylist": False,
+    "extract_flat": "in_playlist",
+    "playlistend": 50,
+}
+
+YTDL_SINGLE_OPTIONS = {
+    **BASE_YTDL_OPTIONS,
+    "noplaylist": True,
+}
+
+ytdl_playlist = yt_dlp.YoutubeDL(YTDL_PLAYLIST_OPTIONS)
+ytdl_single = yt_dlp.YoutubeDL(YTDL_SINGLE_OPTIONS)
 
 MUSIC_URL_REGEX = re.compile(
     r"(https?://(?:www\.|m\.|music\.|open\.)?(?:youtube\.com|youtu\.be|soundcloud\.com|spotify\.com)/[^\s]+)",
@@ -79,6 +93,7 @@ TOKEN = os.getenv("DISCORD_TOKEN")
 WELCOME_CHANNEL_ID = 1379468628549963899
 GOODBYE_CHANNEL_ID = 1449415666233774102
 SECURITY_LOG_CHANNEL_ID = None  # NÊN điền trực tiếp ID kênh log vào đây để không mất khi Render restart
+LIST_MUSIC_CHANNEL_ID = None    # Có thể điền ID kênh List Music hoặc để None (bot tự tìm tên kênh có "List Music")
 
 # --- CẤU HÌNH MIỄN NHIỄM ---
 IMMUNE_ROLE_NAMES = {
@@ -199,13 +214,15 @@ bot = commands.Bot(command_prefix="!", intents=intents, enable_debug_events=True
 welcome_channels = {}
 goodbye_channels = {}
 log_channels = {}
+list_music_channels = {}
 raid_mode_guilds = {}
 
 # Điều phối Voice Watcher & Hàng chờ nhạc
 manual_voice_room = {}           # {guild_id: channel_id}
 manual_voice_paused = set()      # {guild_id}
-music_queues = defaultdict(deque)  # {guild_id: deque([{title, stream_url, webpage_url, requester, text_channel}])}
-current_tracks = {}              # {guild_id: dict}
+music_queues = defaultdict(deque)  # {guild_id: deque([track_dict])}
+current_tracks = {}              # {guild_id: track_dict}
+last_music_text_channel = {}     # {guild_id: TextChannel/VoiceChannel}
 
 # Bộ nhớ theo dõi & Chống lặp API (Anti-Rate-Limit)
 user_msg_timestamps = defaultdict(lambda: deque(maxlen=25))
@@ -496,8 +513,158 @@ async def apply_punishment(message: discord.Message, severity: str, reason: str)
 
 
 # ==========================================
-# HỆ THỐNG PHÁT NHẠC TỰ ĐỘNG & NÚT ĐIỀU KHIỂN
+# HỆ THỐNG PHÁT NHẠC TỰ ĐỘNG, PLAYLIST & KÊNH LIST MUSIC
 # ==========================================
+
+def find_list_music_channel(guild: discord.Guild):
+    """Tìm kênh List Music theo ID cấu hình hoặc tự nhận diện tên kênh chứa 'list' và 'music'."""
+    cid = list_music_channels.get(guild.id, LIST_MUSIC_CHANNEL_ID)
+    if cid:
+        ch = guild.get_channel(cid)
+        if ch:
+            return ch
+
+    for ch in guild.text_channels:
+        norm_name = unicodedata.normalize("NFKC", ch.name).lower()
+        if "list" in norm_name and "music" in norm_name:
+            return ch
+    return None
+
+
+async def collect_list_music_tracks(list_channel: discord.TextChannel, requester: discord.Member, notify_channel) -> list:
+    """Đọc toàn bộ link nhạc trong kênh List Music (từ trên xuống dưới), giữ nguyên thứ tự."""
+    urls = []
+    seen = set()
+
+    async for msg in list_channel.history(limit=200, oldest_first=True):
+        if msg.author.bot:
+            continue
+        for match in MUSIC_URL_REGEX.findall(msg.content or ""):
+            if match not in seen:
+                seen.add(match)
+                urls.append(match)
+
+    tracks = []
+    for url in urls:
+        lower_url = url.lower()
+        # Nếu là link playlist / set -> mở rộng danh sách bài
+        if "/sets/" in lower_url or "list=" in lower_url or "/playlist" in lower_url:
+            try:
+                expanded = await asyncio.to_thread(extract_tracks_fast, url)
+                for t in expanded:
+                    t["requester"] = requester
+                    t["text_channel"] = notify_channel
+                    t["from_list_music"] = True
+                    tracks.append(t)
+                continue
+            except Exception:
+                pass
+
+        tracks.append({
+            "title": "Bài hát trong List Music",
+            "stream_url": None,
+            "webpage_url": url,
+            "duration": 0,
+            "requester": requester,
+            "text_channel": notify_channel,
+            "from_list_music": True,
+        })
+
+    return tracks
+
+
+async def start_list_music_playback(guild: discord.Guild, voice_channel, notify_channel, requester: discord.Member, shuffle_mode: bool):
+    """Lấy toàn bộ nhạc trong kênh List Music và phát (Random hoặc Theo thứ tự)."""
+    list_channel = find_list_music_channel(guild)
+    if not list_channel:
+        await notify_channel.send("❌ Không tìm thấy kênh **List Music** (hãy dùng `!setlistmusic` tại kênh lưu nhạc).")
+        return
+
+    tracks = await collect_list_music_tracks(list_channel, requester, notify_channel)
+    if not tracks:
+        await notify_channel.send(f"📭 Kênh {list_channel.mention} hiện chưa có link nhạc nào.")
+        return
+
+    if shuffle_mode:
+        random.shuffle(tracks)
+        mode_text = "🔀 **Ngẫu nhiên (Random)**"
+    else:
+        mode_text = "📋 **Theo thứ tự (Trên → Dưới)**"
+
+    manual_voice_paused.discard(guild.id)
+    voice_client = guild.voice_client
+    try:
+        if voice_client and voice_client.is_connected():
+            if voice_client.channel != voice_channel:
+                await voice_client.move_to(voice_channel)
+        else:
+            voice_client = await voice_channel.connect(self_mute=False, self_deaf=False)
+    except Exception as e:
+        await notify_channel.send(f"❌ Bot không thể vào phòng call: `{e}`")
+        return
+
+    music_queues[guild.id].clear()
+    music_queues[guild.id].extend(tracks)
+    last_music_text_channel[guild.id] = notify_channel
+
+    await notify_channel.send(
+        f"🎶 Đã nạp **{len(tracks)} bài hát** từ {list_channel.mention} • Chế độ: {mode_text}"
+    )
+
+    if voice_client.is_playing() or voice_client.is_paused():
+        voice_client.stop()
+    else:
+        await play_next_in_queue(guild)
+
+
+class ListMusicPromptView(discord.ui.View):
+    """Nút chọn phát nhạc từ kênh List Music (Random hoặc Theo thứ tự)."""
+    def __init__(self, show_cancel: bool = False):
+        super().__init__(timeout=300)
+        if not show_cancel:
+            self.remove_item(self.cancel_btn)
+
+    async def _resolve_target_vc(self, interaction: discord.Interaction):
+        vc = interaction.guild.voice_client
+        if interaction.user.voice and interaction.user.voice.channel:
+            return interaction.user.voice.channel
+        if vc and vc.is_connected():
+            return vc.channel
+        await interaction.response.send_message("❌ Bạn cần vào một phòng call trước khi phát nhạc!", ephemeral=True)
+        return None
+
+    @discord.ui.button(label="🔀 Phát Random (List Music)", style=discord.ButtonStyle.primary)
+    async def play_random_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        target_vc = await self._resolve_target_vc(interaction)
+        if not target_vc:
+            return
+        await interaction.response.defer()
+        for child in self.children:
+            child.disabled = True
+        try:
+            await interaction.message.edit(view=self)
+        except Exception:
+            pass
+        await start_list_music_playback(interaction.guild, target_vc, interaction.channel, interaction.user, shuffle_mode=True)
+
+    @discord.ui.button(label="📋 Phát theo thứ tự (Trên → Dưới)", style=discord.ButtonStyle.success)
+    async def play_order_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        target_vc = await self._resolve_target_vc(interaction)
+        if not target_vc:
+            return
+        await interaction.response.defer()
+        for child in self.children:
+            child.disabled = True
+        try:
+            await interaction.message.edit(view=self)
+        except Exception:
+            pass
+        await start_list_music_playback(interaction.guild, target_vc, interaction.channel, interaction.user, shuffle_mode=False)
+
+    @discord.ui.button(label="❌ Không", style=discord.ButtonStyle.secondary)
+    async def cancel_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.edit_message(content="👌 Đã bỏ qua phát nhạc từ kênh List Music.", embed=None, view=None)
+
 
 class MusicControlView(discord.ui.View):
     def __init__(self):
@@ -552,7 +719,6 @@ class MusicControlView(discord.ui.View):
 
 
 def fetch_oembed_title(oembed_endpoint: str, target_url: str) -> str:
-    """Lấy tên bài hát từ oEmbed API (không bị chặn bởi IP Render)."""
     req_url = f"{oembed_endpoint}?url={urllib.request.quote(target_url, safe='')}&format=json"
     req = urllib.request.Request(req_url, headers={"User-Agent": "Mozilla/5.0"})
     with urllib.request.urlopen(req, timeout=8) as resp:
@@ -560,44 +726,39 @@ def fetch_oembed_title(oembed_endpoint: str, target_url: str) -> str:
         return data.get("title", "").strip()
 
 
-def clean_youtube_url(url: str) -> str:
-    """Rút gọn link YouTube có playlist/radio về link video gốc."""
-    match = re.search(r"(?:v=|youtu\.be/)([a-zA-Z0-9_-]{11})", url)
-    if match:
-        return f"https://www.youtube.com/watch?v={match.group(1)}"
-    return url
-
-
-def extract_track_info(url: str) -> dict:
-    """Trích xuất luồng âm thanh; tự động fallback sang SoundCloud nếu YouTube chặn IP Render."""
+def resolve_single_stream(url: str, fallback_title: str = "") -> dict:
+    """Lấy stream URL trực tiếp cho 1 bài hát; fallback SoundCloud nếu YouTube chặn IP."""
     lower_url = url.lower()
     note = ""
 
     if "spotify.com" in lower_url:
-        title = fetch_oembed_title("https://open.spotify.com/oembed", url)
+        title = fallback_title if (fallback_title and fallback_title not in ("Đang tải từ Spotify...", "Bài hát trong List Music")) else fetch_oembed_title("https://open.spotify.com/oembed", url)
         if not title:
             raise ValueError("Không thể đọc tên bài hát từ link Spotify này.")
         try:
-            info = ytdl.extract_info(f"ytsearch1:{title}", download=False)
+            info = ytdl_single.extract_info(f"ytsearch1:{title}", download=False)
         except Exception:
-            info = ytdl.extract_info(f"scsearch1:{title}", download=False)
+            info = ytdl_single.extract_info(f"scsearch1:{title}", download=False)
             note = " (tìm qua SoundCloud)"
     elif "youtube.com" in lower_url or "youtu.be" in lower_url:
-        clean_url = clean_youtube_url(url)
         try:
-            info = ytdl.extract_info(clean_url, download=False)
+            info = ytdl_single.extract_info(url, download=False)
         except Exception as yt_err:
-            title = ""
-            try:
-                title = fetch_oembed_title("https://www.youtube.com/oembed", clean_url)
-            except Exception:
-                pass
+            title = fallback_title if (fallback_title and fallback_title != "Bài hát trong List Music") else ""
+            if not title:
+                try:
+                    title = fetch_oembed_title("https://www.youtube.com/oembed", url)
+                except Exception:
+                    pass
             if not title:
                 raise yt_err
-            info = ytdl.extract_info(f"scsearch1:{title}", download=False)
-            note = " (YouTube chặn IP Render → tự động phát từ SoundCloud)"
+            info = ytdl_single.extract_info(f"scsearch1:{title}", download=False)
+            note = " (tự động phát từ SoundCloud)"
     else:
-        info = ytdl.extract_info(url, download=False)
+        info = ytdl_single.extract_info(url, download=False)
+
+    if not info:
+        raise ValueError("Không thể trích xuất dữ liệu bài hát.")
 
     if "entries" in info:
         entries = [e for e in info["entries"] if e]
@@ -606,11 +767,55 @@ def extract_track_info(url: str) -> dict:
         info = entries[0]
 
     return {
-        "title": info.get("title", "Bài hát không rõ tên") + note,
+        "title": (info.get("title") or fallback_title or "Bài hát không rõ tên") + note,
         "stream_url": info["url"],
         "webpage_url": info.get("webpage_url", url),
         "duration": info.get("duration") or 0,
     }
+
+
+def extract_tracks_fast(url: str) -> list:
+    """Quét nhanh link đơn hoặc cả Playlist/Set (extract_flat)."""
+    lower_url = url.lower()
+
+    if "spotify.com" in lower_url:
+        return [{
+            "title": "Đang tải từ Spotify...",
+            "stream_url": None,
+            "webpage_url": url,
+            "duration": 0,
+        }]
+
+    info = ytdl_playlist.extract_info(url, download=False)
+    if not info:
+        raise ValueError("Không thể đọc dữ liệu từ đường dẫn này.")
+
+    if "entries" in info:
+        tracks = []
+        for entry in info["entries"]:
+            if not entry:
+                continue
+            entry_url = entry.get("webpage_url") or entry.get("url")
+            if not entry_url:
+                continue
+            if not entry_url.startswith("http"):
+                entry_url = f"https://www.youtube.com/watch?v={entry_url}"
+            tracks.append({
+                "title": entry.get("title") or "Bài hát trong danh sách",
+                "stream_url": None,
+                "webpage_url": entry_url,
+                "duration": entry.get("duration") or 0,
+            })
+        if not tracks:
+            raise ValueError("Danh sách phát không có bài hát khả dụng.")
+        return tracks
+
+    return [{
+        "title": info.get("title", "Bài hát không rõ tên"),
+        "stream_url": info.get("url"),
+        "webpage_url": info.get("webpage_url", url),
+        "duration": info.get("duration") or 0,
+    }]
 
 
 def format_duration(seconds: int) -> str:
@@ -621,70 +826,129 @@ def format_duration(seconds: int) -> str:
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
 
 
+async def prefetch_next_track(guild_id: int):
+    """Tải trước stream URL của bài tiếp theo trong lúc bài hiện tại đang phát."""
+    queue = music_queues.get(guild_id)
+    if not queue:
+        return
+    next_track = queue[0]
+    if next_track.get("stream_url") or next_track.get("_prefetching"):
+        return
+    next_track["_prefetching"] = True
+    try:
+        resolved = await asyncio.to_thread(
+            resolve_single_stream,
+            next_track["webpage_url"],
+            next_track["title"]
+        )
+        next_track.update(resolved)
+    except Exception:
+        pass
+    finally:
+        next_track.pop("_prefetching", None)
+
+
 async def play_next_in_queue(guild: discord.Guild):
-    """Phát bài tiếp theo trong hàng chờ của server."""
+    """Phát bài tiếp theo trong hàng chờ; tự bỏ qua bài lỗi và hỏi phát List Music khi hết nhạc."""
     voice_client = guild.voice_client
     if not voice_client or not voice_client.is_connected():
         music_queues[guild.id].clear()
         current_tracks.pop(guild.id, None)
         return
 
-    if not music_queues[guild.id]:
-        current_tracks.pop(guild.id, None)
+    last_played = current_tracks.get(guild.id)
+
+    while music_queues[guild.id]:
+        track = music_queues[guild.id].popleft()
+
+        if not track.get("stream_url"):
+            try:
+                resolved = await asyncio.to_thread(
+                    resolve_single_stream,
+                    track["webpage_url"],
+                    track["title"]
+                )
+                track.update(resolved)
+            except Exception as e:
+                print(f"Bỏ qua bài lỗi ({track.get('webpage_url')}): {e}")
+                continue
+
+        current_tracks[guild.id] = track
+
         try:
-            await guild.change_voice_state(channel=voice_client.channel, self_mute=True, self_deaf=False)
+            await guild.change_voice_state(channel=voice_client.channel, self_mute=False, self_deaf=False)
         except Exception:
             pass
+
+        def after_playing(error):
+            if error:
+                print(f"Lỗi phát nhạc ở {guild.name}: {error}")
+            fut = asyncio.run_coroutine_threadsafe(play_next_in_queue(guild), bot.loop)
+            try:
+                fut.result()
+            except Exception:
+                pass
+
+        is_hls = ".m3u8" in track["stream_url"]
+        before_opts = "" if is_hls else "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
+
+        raw_source = discord.FFmpegPCMAudio(
+            track["stream_url"],
+            executable=FFMPEG_EXECUTABLE,
+            before_options=before_opts,
+            options="-vn"
+        )
+        source = discord.PCMVolumeTransformer(raw_source, volume=0.8)
+        voice_client.play(source, after=after_playing)
+
+        embed = discord.Embed(
+            title="🎵 ĐANG PHÁT NHẠC",
+            description=(
+                f"**[{track['title']}]({track['webpage_url']})**\n"
+                f"⏱️ Thời lượng: `{format_duration(track['duration'])}` • "
+                f"📋 Còn lại: `{len(music_queues[guild.id])} bài` • Yêu cầu bởi {track['requester'].mention}"
+            ),
+            color=discord.Color.green()
+        )
+        try:
+            await track["text_channel"].send(embed=embed, view=MusicControlView())
+        except Exception:
+            pass
+
+        if music_queues[guild.id]:
+            asyncio.create_task(prefetch_next_track(guild.id))
         return
 
-    track = music_queues[guild.id].popleft()
-    current_tracks[guild.id] = track
-
+    # Hết toàn bộ hàng chờ
+    current_tracks.pop(guild.id, None)
     try:
-        await guild.change_voice_state(channel=voice_client.channel, self_mute=False, self_deaf=False)
+        await guild.change_voice_state(channel=voice_client.channel, self_mute=True, self_deaf=False)
     except Exception:
         pass
 
-    def after_playing(error):
-        if error:
-            print(f"Lỗi phát nhạc ở {guild.name}: {error}")
-        fut = asyncio.run_coroutine_threadsafe(play_next_in_queue(guild), bot.loop)
+    # Nếu vừa phát xong nhạc gửi trực tiếp trong phòng -> hỏi có muốn phát nhạc từ kênh List Music không
+    notify_ch = last_music_text_channel.get(guild.id) or (last_played.get("text_channel") if last_played else None)
+    list_ch = find_list_music_channel(guild)
+    has_humans = voice_client.channel and any(not m.bot for m in voice_client.channel.members)
+
+    if notify_ch and list_ch and has_humans and last_played and not last_played.get("from_list_music"):
+        prompt_embed = discord.Embed(
+            title="🎶 ĐÃ PHÁT XONG NHẠC TRONG HÀNG CHỜ",
+            description=f"Bạn có muốn phát tiếp bộ nhạc sưu tầm trong kênh {list_ch.mention} không?",
+            color=discord.Color.blurple()
+        )
         try:
-            fut.result()
+            await notify_ch.send(embed=prompt_embed, view=ListMusicPromptView(show_cancel=True))
         except Exception:
             pass
-
-    is_hls = ".m3u8" in track["stream_url"]
-    before_opts = "" if is_hls else "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
-
-    raw_source = discord.FFmpegPCMAudio(
-        track["stream_url"],
-        executable=FFMPEG_EXECUTABLE,
-        before_options=before_opts,
-        options="-vn"
-    )
-    source = discord.PCMVolumeTransformer(raw_source, volume=0.8)
-    voice_client.play(source, after=after_playing)
-
-    embed = discord.Embed(
-        title="🎵 ĐANG PHÁT NHẠC",
-        description=(
-            f"**[{track['title']}]({track['webpage_url']})**\n"
-            f"⏱️ Thời lượng: `{format_duration(track['duration'])}` • Yêu cầu bởi {track['requester'].mention}"
-        ),
-        color=discord.Color.green()
-    )
-    try:
-        await track["text_channel"].send(embed=embed, view=MusicControlView())
-    except Exception:
-        pass
 
 
 async def handle_music_link(message: discord.Message, url: str):
-    """Tự động xử lý link nhạc dán trực tiếp vào chat của phòng call."""
+    """Tự động xử lý link bài đơn hoặc cả Playlist/Set dán vào chat phòng call."""
     guild = message.guild
     target_vc = message.channel
     manual_voice_paused.discard(guild.id)
+    last_music_text_channel[guild.id] = message.channel
 
     voice_client = guild.voice_client
     try:
@@ -698,20 +962,26 @@ async def handle_music_link(message: discord.Message, url: str):
         return
 
     try:
-        track = await asyncio.to_thread(extract_track_info, url)
+        tracks = await asyncio.to_thread(extract_tracks_fast, url)
     except Exception as e:
         await message.channel.send(f"❌ Không thể phát link nhạc này: `{e}`")
         return
 
-    track["requester"] = message.author
-    track["text_channel"] = message.channel
+    for t in tracks:
+        t["requester"] = message.author
+        t["text_channel"] = message.channel
+        t["from_list_music"] = False
+        music_queues[guild.id].append(t)
 
-    music_queues[guild.id].append(track)
+    if len(tracks) > 1:
+        await message.channel.send(f"📋 Đã tự động nhận danh sách **{len(tracks)} bài hát** vào hàng chờ!")
 
     if voice_client.is_playing() or voice_client.is_paused():
-        await message.channel.send(
-            f"➕ Đã thêm vào hàng chờ (#{len(music_queues[guild.id])}): **{track['title']}**"
-        )
+        if len(tracks) == 1:
+            await message.channel.send(
+                f"➕ Đã thêm vào hàng chờ (#{len(music_queues[guild.id])}): **{tracks[0]['title']}**"
+            )
+        asyncio.create_task(prefetch_next_track(guild.id))
     else:
         await play_next_in_queue(guild)
 
@@ -1061,8 +1331,31 @@ async def on_message_edit(before: discord.Message, after: discord.Message):
 
 
 # ==========================================
-# LỆNH PHÁT NHẠC & QUẢN TRỊ AN NINH
+# LỆNH PHÁT NHẠC, LIST MUSIC & QUẢN TRỊ AN NINH
 # ==========================================
+
+@bot.command(name="list")
+async def play_list_music(ctx):
+    """Mở menu chọn phát nhạc từ kênh List Music (Random hoặc Theo thứ tự)."""
+    list_ch = find_list_music_channel(ctx.guild)
+    if not list_ch:
+        await ctx.send("❌ Không tìm thấy kênh **List Music**! Hãy dùng lệnh `!setlistmusic` tại kênh chứa link nhạc.")
+        return
+
+    embed = discord.Embed(
+        title="💿 PHÁT NHẠC TỪ KÊNH LIST MUSIC",
+        description=f"Chọn chế độ phát các bài hát đã lưu trong {list_ch.mention}:",
+        color=discord.Color.blurple()
+    )
+    await ctx.send(embed=embed, view=ListMusicPromptView(show_cancel=False))
+
+
+@bot.command(name="setlistmusic")
+@commands.has_permissions(administrator=True)
+async def set_list_music(ctx):
+    list_music_channels[ctx.guild.id] = ctx.channel.id
+    await ctx.send(f"✅ Đã thiết lập kênh {ctx.channel.mention} làm **kênh List Music**!")
+
 
 @bot.command(name="skip")
 async def skip_music(ctx):
@@ -1112,7 +1405,8 @@ async def show_queue(ctx):
     if now_playing:
         lines.append(f"▶️ **Đang phát:** {now_playing['title']}")
     for idx, t in enumerate(queue[:10], start=1):
-        lines.append(f"`{idx}.` {t['title']}")
+        label = t["title"] if t["title"] != "Bài hát trong List Music" else t["webpage_url"]
+        lines.append(f"`{idx}.` {label}")
     if len(queue) > 10:
         lines.append(f"...và {len(queue) - 10} bài khác.")
     await ctx.send("\n".join(lines))
@@ -1282,12 +1576,15 @@ async def security_status(ctx):
     raid_active = "🟢 Đang BẬT" if is_raid_mode(ctx.guild.id) else "⚪ Đang TẮT"
     log_id = log_channels.get(ctx.guild.id, SECURITY_LOG_CHANNEL_ID)
     log_text = f"<#{log_id}>" if log_id else "Chưa cấu hình (dùng `!setlog`)"
+    list_ch = find_list_music_channel(ctx.guild)
+    list_text = list_ch.mention if list_ch else "Chưa tìm thấy (dùng `!setlistmusic`)"
     embed = discord.Embed(
         title="🛡️ TRẠNG THÁI AN NINH MÁY CHỦ",
         description=(
             f"• **Anti-Spam / Anti-Profanity / Anti-Phishing:** 🟢 Đang hoạt động\n"
             f"• **An ninh Voice & Soundboard (24/7 Auto):** 🟢 Đang hoạt động\n"
-            f"• **Auto Phát Nhạc (YouTube/SoundCloud/Spotify):** 🟢 Sẵn sàng\n"
+            f"• **Auto Phát Nhạc & Playlist (YT/SC/Spotify):** 🟢 Sẵn sàng\n"
+            f"• **Kênh List Music:** {list_text}\n"
             f"• **Anti-Nuke (Chống phá kênh/role/ban):** 🟢 Đang hoạt động\n"
             f"• **Chế độ Anti-Raid:** {raid_active}\n"
             f"• **Kênh Security Log:** {log_text}"
