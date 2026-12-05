@@ -496,8 +496,60 @@ async def apply_punishment(message: discord.Message, severity: str, reason: str)
 
 
 # ==========================================
-# HỆ THỐNG PHÁT NHẠC TỰ ĐỘNG (YOUTUBE / SOUNDCLOUD / SPOTIFY)
+# HỆ THỐNG PHÁT NHẠC TỰ ĐỘNG & NÚT ĐIỀU KHIỂN
 # ==========================================
+
+class MusicControlView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    async def _check_same_vc(self, interaction: discord.Interaction) -> bool:
+        vc = interaction.guild.voice_client if interaction.guild else None
+        if not vc or not vc.is_connected():
+            await interaction.response.send_message("ℹ️ Bot hiện không phát nhạc trong phòng call nào.", ephemeral=True)
+            return False
+        if not interaction.user.voice or interaction.user.voice.channel != vc.channel:
+            await interaction.response.send_message("❌ Bạn cần ở trong cùng phòng call với bot để điều khiển nhạc!", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="⏸️ Tạm dừng", style=discord.ButtonStyle.secondary, custom_id="btn_music_pause")
+    async def pause_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not await self._check_same_vc(interaction):
+            return
+        vc = interaction.guild.voice_client
+        if vc.is_playing():
+            vc.pause()
+            await interaction.response.send_message(f"⏸️ {interaction.user.mention} đã tạm dừng nhạc.")
+        elif vc.is_paused():
+            await interaction.response.send_message("ℹ️ Nhạc đang được tạm dừng rồi.", ephemeral=True)
+        else:
+            await interaction.response.send_message("ℹ️ Hiện không có bài nào đang phát.", ephemeral=True)
+
+    @discord.ui.button(label="▶️ Tiếp tục", style=discord.ButtonStyle.success, custom_id="btn_music_resume")
+    async def resume_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not await self._check_same_vc(interaction):
+            return
+        vc = interaction.guild.voice_client
+        if vc.is_paused():
+            vc.resume()
+            await interaction.response.send_message(f"▶️ {interaction.user.mention} đã tiếp tục phát nhạc.")
+        elif vc.is_playing():
+            await interaction.response.send_message("ℹ️ Nhạc vẫn đang phát bình thường.", ephemeral=True)
+        else:
+            await interaction.response.send_message("ℹ️ Hiện không có bài nào trong hàng chờ.", ephemeral=True)
+
+    @discord.ui.button(label="⏭️ Chuyển bài tiếp theo", style=discord.ButtonStyle.primary, custom_id="btn_music_skip")
+    async def skip_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not await self._check_same_vc(interaction):
+            return
+        vc = interaction.guild.voice_client
+        if vc.is_playing() or vc.is_paused():
+            vc.stop()
+            await interaction.response.send_message(f"⏭️ {interaction.user.mention} đã chuyển sang bài tiếp theo!")
+        else:
+            await interaction.response.send_message("ℹ️ Hiện không có bài hát nào để chuyển.", ephemeral=True)
+
 
 def fetch_oembed_title(oembed_endpoint: str, target_url: str) -> str:
     """Lấy tên bài hát từ oEmbed API (không bị chặn bởi IP Render)."""
@@ -535,7 +587,6 @@ def extract_track_info(url: str) -> dict:
         try:
             info = ytdl.extract_info(clean_url, download=False)
         except Exception as yt_err:
-            # Nếu YouTube chặn IP cloud -> lấy tên bài từ YouTube oEmbed rồi phát bản trên SoundCloud
             title = ""
             try:
                 title = fetch_oembed_title("https://www.youtube.com/oembed", clean_url)
@@ -624,7 +675,7 @@ async def play_next_in_queue(guild: discord.Guild):
         color=discord.Color.green()
     )
     try:
-        await track["text_channel"].send(embed=embed)
+        await track["text_channel"].send(embed=embed, view=MusicControlView())
     except Exception:
         pass
 
