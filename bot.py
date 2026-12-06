@@ -83,8 +83,13 @@ ytdl_playlist = yt_dlp.YoutubeDL(YTDL_PLAYLIST_OPTIONS)
 ytdl_single = yt_dlp.YoutubeDL(YTDL_SINGLE_OPTIONS)
 
 MUSIC_URL_REGEX = re.compile(
-    r"(https?://(?:www\.|m\.|music\.|open\.)?(?:youtube\.com|youtu\.be|soundcloud\.com|spotify\.com)/[^\s]+)",
+    r"(https?://(?:www\.|m\.|music\.|open\.|on\.)?(?:youtube\.com|youtu\.be|soundcloud\.com|spotify\.com)/[^\s>]+)",
     re.IGNORECASE
+)
+
+BUSY_ROOM_MSG = (
+    "Bot hiện đang hoạt động ở Room Call khác rồi, nếu bạn cần mượn bot để đảm bảo an ninh Room Call & phát nhạc "
+    "thì hãy xin QUẢN TRỊ VIÊN để mượn bot nhé!"
 )
 
 # --- CẤU HÌNH BOT ---
@@ -102,7 +107,7 @@ IMMUNE_ROLE_NAMES = {
     "V-VIP",
     "QUẢN TRỊ VIÊN",
     "MANAGER",
-    "CON CƯNG INF",
+    "BÉ NGOAN INF",
     "SERVER BOOSTER",
     "STAFF",
     "NGƯỜI PHÁN XỬ INF",
@@ -219,16 +224,19 @@ list_music_channels = {}
 member_count_channels = {}
 raid_mode_guilds = {}
 
-# Chống Rate Limit khi đổi tên kênh Members (Discord giới hạn 2 lần / 10 phút / kênh)
+# Chống Rate Limit khi đổi tên kênh Members
 last_member_count_edit = {}      # {guild_id: datetime}
 pending_member_count_tasks = {}  # {guild_id: asyncio.Task}
 
-# Điều phối Voice Watcher & Hàng chờ nhạc
-manual_voice_room = {}           # {guild_id: channel_id}
-manual_voice_paused = set()      # {guild_id}
-music_queues = defaultdict(deque)  # {guild_id: deque([track_dict])}
-current_tracks = {}              # {guild_id: track_dict}
-last_music_text_channel = {}     # {guild_id: TextChannel/VoiceChannel}
+# Điều phối Voice Watcher, Hàng chờ & Lịch sử nhạc
+manual_voice_room = {}               # {guild_id: channel_id}
+manual_voice_paused = set()          # {guild_id}
+music_queues = defaultdict(deque)      # {guild_id: deque([track_dict])}
+music_history = defaultdict(lambda: deque(maxlen=30))  # {guild_id: deque([track_dict])}
+current_tracks = {}                  # {guild_id: track_dict}
+last_music_text_channel = {}         # {guild_id: TextChannel/VoiceChannel}
+skip_history_push = set()            # {guild_id}
+manual_music_stopped = set()         # {guild_id}
 
 # Bộ nhớ theo dõi & Chống lặp API (Anti-Rate-Limit)
 user_msg_timestamps = defaultdict(lambda: deque(maxlen=25))
@@ -251,7 +259,6 @@ voice_punish_cooldown = {}       # {(guild_id, user_id): datetime}
 # ==========================================
 
 def find_member_count_channel(guild: discord.Guild):
-    """Tìm kênh đếm thành viên theo ID cấu hình hoặc tự nhận diện kênh thoại bắt đầu bằng 'Members:'."""
     cid = member_count_channels.get(guild.id, MEMBER_COUNT_CHANNEL_ID)
     if cid:
         ch = guild.get_channel(cid)
@@ -266,7 +273,6 @@ def find_member_count_channel(guild: discord.Guild):
 
 
 async def update_member_count_channel(guild: discord.Guild, force: bool = False):
-    """Cập nhật tên kênh Members: <số> ngay lập tức, có chống Rate Limit khi nhiều người vào/ra cùng lúc."""
     ch = find_member_count_channel(guild)
     if not ch:
         return
@@ -279,7 +285,6 @@ async def update_member_count_channel(guild: discord.Guild, force: bool = False)
     now = datetime.now(timezone.utc)
     last_edit = last_member_count_edit.get(guild.id)
 
-    # Nếu chưa qua 300 giây (5 phút) từ lần đổi tên trước và không ép buộc -> hẹn giờ cập nhật nốt
     if not force and last_edit and (now - last_edit).total_seconds() < 300:
         existing_task = pending_member_count_tasks.get(guild.id)
         if existing_task and not existing_task.done():
@@ -320,6 +325,19 @@ def is_immune(member: discord.Member) -> bool:
     for role in member.roles:
         if role.name.strip().lower() in IMMUNE_ROLE_NAMES_LOWER:
             return True
+    return False
+
+
+def is_bot_busy_in_other_room(guild: discord.Guild, target_vc, actor: discord.Member) -> bool:
+    """
+    Kiểm tra bot có đang bận ở phòng call khác (còn thành viên thật) hay không.
+    Nếu có và người gọi KHÔNG phải Quản trị viên / miễn nhiễm -> trả về True để chặn.
+    """
+    vc = guild.voice_client
+    if vc and vc.is_connected() and vc.channel and vc.channel != target_vc:
+        if any(not m.bot for m in vc.channel.members):
+            if not is_immune(actor):
+                return True
     return False
 
 
@@ -497,7 +515,7 @@ async def apply_punishment(message: discord.Message, severity: str, reason: str)
                 pass
 
             warn_embed = discord.Embed(
-                title="🛡️ HỆ THỐNG AN NINH MÁY CHỦ",
+                title="🛡️ HỆ THNG AN NINH MÁY CHỦ",
                 description=(
                     f"👤 **Thành viên:** {member.mention} (`{member.id}`)\n"
                     f"📌 **Kênh:** {channel.mention}\n"
@@ -635,6 +653,10 @@ async def collect_list_music_tracks(list_channel: discord.TextChannel, requester
 
 
 async def start_list_music_playback(guild: discord.Guild, voice_channel, notify_channel, requester: discord.Member, shuffle_mode: bool):
+    if is_bot_busy_in_other_room(guild, voice_channel, requester):
+        await notify_channel.send(BUSY_ROOM_MSG)
+        return
+
     list_channel = find_list_music_channel(guild)
     if not list_channel:
         await notify_channel.send("❌ Không tìm thấy kênh **List Music** (hãy dùng `!setlistmusic` tại kênh lưu nhạc).")
@@ -652,6 +674,7 @@ async def start_list_music_playback(guild: discord.Guild, voice_channel, notify_
         mode_text = "📋 **Theo thứ tự (Trên → Dưới)**"
 
     manual_voice_paused.discard(guild.id)
+    manual_music_stopped.discard(guild.id)
     voice_client = guild.voice_client
     try:
         if voice_client and voice_client.is_connected():
@@ -672,6 +695,7 @@ async def start_list_music_playback(guild: discord.Guild, voice_channel, notify_
     )
 
     if voice_client.is_playing() or voice_client.is_paused():
+        skip_history_push.add(guild.id)
         voice_client.stop()
     else:
         await play_next_in_queue(guild)
@@ -685,12 +709,21 @@ class ListMusicPromptView(discord.ui.View):
 
     async def _resolve_target_vc(self, interaction: discord.Interaction):
         vc = interaction.guild.voice_client
+        target_vc = None
         if interaction.user.voice and interaction.user.voice.channel:
-            return interaction.user.voice.channel
-        if vc and vc.is_connected():
-            return vc.channel
-        await interaction.response.send_message("❌ Bạn cần vào một phòng call trước khi phát nhạc!", ephemeral=True)
-        return None
+            target_vc = interaction.user.voice.channel
+        elif vc and vc.is_connected():
+            target_vc = vc.channel
+
+        if not target_vc:
+            await interaction.response.send_message("❌ Bạn cần vào một phòng call trước khi phát nhạc!", ephemeral=True)
+            return None
+
+        if is_bot_busy_in_other_room(interaction.guild, target_vc, interaction.user):
+            await interaction.response.send_message(BUSY_ROOM_MSG, ephemeral=False)
+            return None
+
+        return target_vc
 
     @discord.ui.button(label="🔀 Phát Random (List Music)", style=discord.ButtonStyle.primary)
     async def play_random_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -739,7 +772,30 @@ class MusicControlView(discord.ui.View):
             return False
         return True
 
-    @discord.ui.button(label="⏸️ Tạm dừng", style=discord.ButtonStyle.secondary, custom_id="btn_music_pause")
+    @discord.ui.button(label="⏮️ Phát lại bài trước", style=discord.ButtonStyle.secondary, custom_id="btn_music_prev", row=0)
+    async def prev_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not await self._check_same_vc(interaction):
+            return
+        gid = interaction.guild.id
+        if not music_history[gid]:
+            await interaction.response.send_message("ℹ️ Chưa có bài hát trước đó để phát lại.", ephemeral=True)
+            return
+
+        prev_track = music_history[gid].pop()
+        curr_track = current_tracks.get(gid)
+        if curr_track:
+            music_queues[gid].appendleft(curr_track)
+        music_queues[gid].appendleft(prev_track)
+        skip_history_push.add(gid)
+
+        vc = interaction.guild.voice_client
+        await interaction.response.send_message(f"⏮️ {interaction.user.mention} đã chọn phát lại bài trước: **{prev_track['title']}**")
+        if vc.is_playing() or vc.is_paused():
+            vc.stop()
+        else:
+            await play_next_in_queue(interaction.guild)
+
+    @discord.ui.button(label="⏸️ Tạm dừng", style=discord.ButtonStyle.secondary, custom_id="btn_music_pause", row=0)
     async def pause_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not await self._check_same_vc(interaction):
             return
@@ -752,7 +808,7 @@ class MusicControlView(discord.ui.View):
         else:
             await interaction.response.send_message("ℹ️ Hiện không có bài nào đang phát.", ephemeral=True)
 
-    @discord.ui.button(label="▶️ Tiếp tục", style=discord.ButtonStyle.success, custom_id="btn_music_resume")
+    @discord.ui.button(label="▶️ Tiếp tục", style=discord.ButtonStyle.success, custom_id="btn_music_resume", row=0)
     async def resume_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not await self._check_same_vc(interaction):
             return
@@ -765,7 +821,7 @@ class MusicControlView(discord.ui.View):
         else:
             await interaction.response.send_message("ℹ️ Hiện không có bài nào trong hàng chờ.", ephemeral=True)
 
-    @discord.ui.button(label="⏭️ Chuyển bài tiếp theo", style=discord.ButtonStyle.primary, custom_id="btn_music_skip")
+    @discord.ui.button(label="⏭️ Chuyển bài tiếp theo", style=discord.ButtonStyle.primary, custom_id="btn_music_skip", row=1)
     async def skip_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not await self._check_same_vc(interaction):
             return
@@ -775,6 +831,23 @@ class MusicControlView(discord.ui.View):
             await interaction.response.send_message(f"⏭️ {interaction.user.mention} đã chuyển sang bài tiếp theo!")
         else:
             await interaction.response.send_message("ℹ️ Hiện không có bài hát nào để chuyển.", ephemeral=True)
+
+    @discord.ui.button(label="⏹️ Dừng hẳn nhạc", style=discord.ButtonStyle.danger, custom_id="btn_music_stop", row=1)
+    async def stop_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not await self._check_same_vc(interaction):
+            return
+        gid = interaction.guild.id
+        manual_music_stopped.add(gid)
+        music_queues[gid].clear()
+        current_tracks.pop(gid, None)
+        vc = interaction.guild.voice_client
+        if vc.is_playing() or vc.is_paused():
+            vc.stop()
+        try:
+            await interaction.guild.change_voice_state(channel=vc.channel, self_mute=True, self_deaf=False)
+        except Exception:
+            pass
+        await interaction.response.send_message(f"⏹️ {interaction.user.mention} đã **dừng hẳn nhạc** và xóa hàng chờ (bot vẫn ở lại canh an ninh phòng).")
 
 
 def fetch_oembed_title(oembed_endpoint: str, target_url: str) -> str:
@@ -912,6 +985,10 @@ async def play_next_in_queue(guild: discord.Guild):
         return
 
     last_played = current_tracks.get(guild.id)
+    if guild.id in skip_history_push:
+        skip_history_push.discard(guild.id)
+    elif last_played:
+        music_history[guild.id].append(last_played)
 
     while music_queues[guild.id]:
         track = music_queues[guild.id].popleft()
@@ -980,6 +1057,10 @@ async def play_next_in_queue(guild: discord.Guild):
     except Exception:
         pass
 
+    if guild.id in manual_music_stopped:
+        manual_music_stopped.discard(guild.id)
+        return
+
     notify_ch = last_music_text_channel.get(guild.id) or (last_played.get("text_channel") if last_played else None)
     list_ch = find_list_music_channel(guild)
     has_humans = voice_client.channel and any(not m.bot for m in voice_client.channel.members)
@@ -997,9 +1078,16 @@ async def play_next_in_queue(guild: discord.Guild):
 
 
 async def handle_music_link(message: discord.Message, url: str):
+    """Tự động vào room call và phát nhạc khi gửi link trực tiếp vào phần chat của phòng call."""
     guild = message.guild
     target_vc = message.channel
+
+    if is_bot_busy_in_other_room(guild, target_vc, message.author):
+        await message.channel.send(BUSY_ROOM_MSG)
+        return
+
     manual_voice_paused.discard(guild.id)
+    manual_music_stopped.discard(guild.id)
     last_music_text_channel[guild.id] = message.channel
 
     voice_client = guild.voice_client
@@ -1043,18 +1131,20 @@ async def handle_music_link(message: discord.Message, url: str):
 # ==========================================
 
 async def manage_voice_watcher(guild: discord.Guild):
-    """Tự động vào phòng call đang có người (self_mute=True, self_deaf=False) để bắt Soundboard 24/7."""
     if guild.id in manual_voice_paused:
         return
 
     voice_client = guild.voice_client
 
-    if voice_client and (voice_client.is_playing() or voice_client.is_paused() or music_queues[guild.id]):
-        if voice_client.channel and any(not m.bot for m in voice_client.channel.members):
+    # Nếu bot đang ở trong 1 phòng call và phòng đó vẫn còn người -> KHÔNG tự ý rời sang phòng khác
+    if voice_client and voice_client.is_connected() and voice_client.channel:
+        if any(not m.bot for m in voice_client.channel.members):
             return
-        music_queues[guild.id].clear()
-        current_tracks.pop(guild.id, None)
-        voice_client.stop()
+        # Nếu mọi người trong phòng đang nghe nhạc rời hết -> dừng nhạc & dọn hàng chờ
+        if voice_client.is_playing() or voice_client.is_paused() or music_queues[guild.id]:
+            music_queues[guild.id].clear()
+            current_tracks.pop(guild.id, None)
+            voice_client.stop()
 
     pinned_id = manual_voice_room.get(guild.id)
     if pinned_id:
@@ -1096,7 +1186,6 @@ async def manage_voice_watcher(guild: discord.Guild):
 
 
 async def punish_voice_spammer(member: discord.Member, reason: str):
-    """Mute mic, mute loa, kick khỏi room call và hạn chế 5 phút (lần 1) / 1 tuần (lần 2)."""
     guild = member.guild
     key = (guild.id, member.id)
     now = datetime.now(timezone.utc)
@@ -1160,7 +1249,6 @@ async def punish_voice_spammer(member: discord.Member, reason: str):
 
 @bot.event
 async def on_socket_raw_receive(msg):
-    """Bắt trực tiếp mọi gói tin Soundboard (kể cả âm thanh từ máy chủ khác) qua Gateway."""
     if not isinstance(msg, str) or "VOICE_CHANNEL_EFFECT_SEND" not in msg:
         return
 
@@ -1209,7 +1297,6 @@ async def on_socket_raw_receive(msg):
 
 @bot.event
 async def on_voice_state_update(member: discord.Member, before: discord.VoiceState, after: discord.VoiceState):
-    """Auto-watch phòng call 24/7 và bắt spam vào/ra phòng hoặc bật/tắt mic-loa liên tục."""
     if not member.guild:
         return
 
@@ -1361,6 +1448,7 @@ async def on_message(message: discord.Message):
             await apply_punishment(message, severity, reason)
             return
 
+    # Phát nhạc tự động khi gửi link vào phần chat của bất kỳ phòng Voice / Stage nào
     if isinstance(message.channel, (discord.VoiceChannel, discord.StageChannel)):
         if not message.content.startswith("!"):
             match = MUSIC_URL_REGEX.search(message.content or "")
@@ -1391,7 +1479,6 @@ async def on_message_edit(before: discord.Message, after: discord.Message):
 @bot.command(name="setmembercount")
 @commands.has_permissions(administrator=True)
 async def set_member_count(ctx, channel: discord.VoiceChannel = None):
-    """Chỉ định kênh thoại hiển thị số thành viên (mặc định tự tìm kênh 'Members: ...')."""
     target = channel or find_member_count_channel(ctx.guild)
     if not target:
         await ctx.send("❌ Hãy truyền kênh thoại vào lệnh, ví dụ: `!setmembercount #Members: 268` hoặc truyền ID kênh.")
@@ -1410,7 +1497,11 @@ async def force_update_members(ctx):
 
 @bot.command(name="list")
 async def play_list_music(ctx):
-    """Mở menu chọn phát nhạc từ kênh List Music (Random hoặc Theo thứ tự)."""
+    if ctx.author.voice and ctx.author.voice.channel:
+        if is_bot_busy_in_other_room(ctx.guild, ctx.author.voice.channel, ctx.author):
+            await ctx.send(BUSY_ROOM_MSG)
+            return
+
     list_ch = find_list_music_channel(ctx.guild)
     if not list_ch:
         await ctx.send("❌ Không tìm thấy kênh **List Music**! Hãy dùng lệnh `!setlistmusic` tại kênh chứa link nhạc.")
@@ -1459,12 +1550,13 @@ async def resume_music(ctx):
 
 @bot.command(name="stop")
 async def stop_music(ctx):
+    manual_music_stopped.add(ctx.guild.id)
     music_queues[ctx.guild.id].clear()
     current_tracks.pop(ctx.guild.id, None)
     vc = ctx.guild.voice_client
     if vc and (vc.is_playing() or vc.is_paused()):
         vc.stop()
-    await ctx.send("⏹️ Đã dừng phát nhạc và xóa hàng chờ (bot vẫn ở lại canh an ninh phòng).")
+    await ctx.send("⏹️ Đã dừng hẳn nhạc và xóa hàng chờ (bot vẫn ở lại canh an ninh phòng).")
 
 
 @bot.command(name="queue")
@@ -1487,13 +1579,16 @@ async def show_queue(ctx):
 
 
 @bot.command(name="join")
-@commands.has_permissions(move_members=True)
 async def join_voice(ctx):
     if not ctx.author.voice or not ctx.author.voice.channel:
         await ctx.send("❌ Bạn cần vào một phòng call trước!")
         return
 
     channel = ctx.author.voice.channel
+    if is_bot_busy_in_other_room(ctx.guild, channel, ctx.author):
+        await ctx.send(BUSY_ROOM_MSG)
+        return
+
     manual_voice_paused.discard(ctx.guild.id)
     manual_voice_room[ctx.guild.id] = channel.id
 
@@ -1513,6 +1608,7 @@ async def join_voice(ctx):
 async def leave_voice(ctx):
     manual_voice_room.pop(ctx.guild.id, None)
     manual_voice_paused.add(ctx.guild.id)
+    manual_music_stopped.add(ctx.guild.id)
     music_queues[ctx.guild.id].clear()
     current_tracks.pop(ctx.guild.id, None)
     if ctx.guild.voice_client and ctx.guild.voice_client.is_connected():
@@ -1719,7 +1815,6 @@ async def on_member_join(member: discord.Member):
         except Exception:
             pass
 
-    # Cập nhật số thành viên trực tiếp
     await update_member_count_channel(guild)
 
     channel_id = welcome_channels.get(guild.id, WELCOME_CHANNEL_ID)
@@ -1748,7 +1843,6 @@ async def on_member_join(member: discord.Member):
 
 @bot.event
 async def on_member_remove(member: discord.Member):
-    # Cập nhật số thành viên trực tiếp
     await update_member_count_channel(member.guild)
 
     channel_id = goodbye_channels.get(member.guild.id, GOODBYE_CHANNEL_ID)
