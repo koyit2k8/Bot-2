@@ -545,7 +545,7 @@ async def apply_punishment(message: discord.Message, severity: str, reason: str)
                 pass
 
             warn_embed = discord.Embed(
-                title="🛡️ HỆ THNG AN NINH MÁY CHỦ",
+                title="🛡️ HỆ THỐNG AN NINH MÁY CHỦ",
                 description=(
                     f"👤 **Thành viên:** {member.mention} (`{member.id}`)\n"
                     f"📌 **Kênh:** {channel.mention}\n"
@@ -1073,7 +1073,7 @@ class MusicControlView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
 
-    async def _check_same_vc(self, interaction: discord.Interaction) -> bool:
+    async def _check_music_control(self, interaction: discord.Interaction) -> bool:
         vc = interaction.guild.voice_client if interaction.guild else None
         if not vc or not vc.is_connected():
             await interaction.response.send_message("ℹ️ Bot hiện không phát nhạc trong phòng call nào.", ephemeral=True)
@@ -1081,11 +1081,31 @@ class MusicControlView(discord.ui.View):
         if not interaction.user.voice or interaction.user.voice.channel != vc.channel:
             await interaction.response.send_message("❌ Bạn cần ở trong cùng phòng call với bot để điều khiển nhạc!", ephemeral=True)
             return False
-        return True
+
+        # Chỉ người yêu cầu bài hát đang phát hoặc 3 role Admin (QUẢN TRỊ VIÊN, CREATOR, MANAGER) mới được điều khiển nút
+        if isinstance(interaction.user, discord.Member) and can_control_bot_room(interaction.user):
+            return True
+
+        curr_track = current_tracks.get(interaction.guild.id)
+        requester = curr_track.get("requester") if curr_track else None
+        if requester and requester.id == interaction.user.id:
+            return True
+
+        if requester:
+            await interaction.response.send_message(
+                f"❌ Chỉ {requester.mention} (người yêu cầu phát nhạc) hoặc **QUẢN TRỊ VIÊN**, **CREATOR**, **MANAGER** mới có quyền điều khiển các nút này!",
+                ephemeral=True
+            )
+        else:
+            await interaction.response.send_message(
+                "❌ Chỉ người yêu cầu phát nhạc hoặc **QUẢN TRỊ VIÊN**, **CREATOR**, **MANAGER** mới có quyền điều khiển các nút này!",
+                ephemeral=True
+            )
+        return False
 
     @discord.ui.button(label="⏮️ Phát lại bài trước", style=discord.ButtonStyle.secondary, custom_id="btn_music_prev", row=0)
     async def prev_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not await self._check_same_vc(interaction):
+        if not await self._check_music_control(interaction):
             return
         gid = interaction.guild.id
         if not music_history[gid]:
@@ -1108,7 +1128,7 @@ class MusicControlView(discord.ui.View):
 
     @discord.ui.button(label="⏸️ Tạm dừng", style=discord.ButtonStyle.secondary, custom_id="btn_music_pause", row=0)
     async def pause_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not await self._check_same_vc(interaction):
+        if not await self._check_music_control(interaction):
             return
         vc = interaction.guild.voice_client
         if vc.is_playing():
@@ -1121,7 +1141,7 @@ class MusicControlView(discord.ui.View):
 
     @discord.ui.button(label="▶️ Tiếp tục", style=discord.ButtonStyle.success, custom_id="btn_music_resume", row=0)
     async def resume_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not await self._check_same_vc(interaction):
+        if not await self._check_music_control(interaction):
             return
         vc = interaction.guild.voice_client
         if vc.is_paused():
@@ -1134,7 +1154,7 @@ class MusicControlView(discord.ui.View):
 
     @discord.ui.button(label="⏭️ Chuyển bài tiếp theo", style=discord.ButtonStyle.primary, custom_id="btn_music_skip", row=1)
     async def skip_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not await self._check_same_vc(interaction):
+        if not await self._check_music_control(interaction):
             return
         vc = interaction.guild.voice_client
         if vc.is_playing() or vc.is_paused():
@@ -1145,7 +1165,7 @@ class MusicControlView(discord.ui.View):
 
     @discord.ui.button(label="⏹️ Dừng hẳn nhạc", style=discord.ButtonStyle.danger, custom_id="btn_music_stop", row=1)
     async def stop_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not await self._check_same_vc(interaction):
+        if not await self._check_music_control(interaction):
             return
         gid = interaction.guild.id
         manual_music_stopped.add(gid)
