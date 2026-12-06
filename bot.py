@@ -99,7 +99,7 @@ WELCOME_CHANNEL_ID = 1379468628549963899
 GOODBYE_CHANNEL_ID = 1449415666233774102
 SECURITY_LOG_CHANNEL_ID = None  # NÊN điền trực tiếp ID kênh log vào đây để không mất khi Render restart
 LIST_MUSIC_CHANNEL_ID = 1536034205799284746
-MEMBER_COUNT_CHANNEL_ID = None  # Có thể điền ID kênh thoại "Members: ..." hoặc để None (bot tự tìm kênh bắt đầu bằng "Members:")
+MEMBER_COUNT_CHANNEL_ID = 1535272439079243857  # Có thể điền ID kênh thoại "Members: ..." hoặc để None (bot tự tìm kênh bắt đầu bằng "Members:")
 
 # --- CẤU HÌNH MIỄN NHIỄM ---
 IMMUNE_ROLE_NAMES = {
