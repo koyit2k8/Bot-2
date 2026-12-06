@@ -99,7 +99,7 @@ WELCOME_CHANNEL_ID = 1379468628549963899
 GOODBYE_CHANNEL_ID = 1449415666233774102
 SECURITY_LOG_CHANNEL_ID = None  # NÊN điền trực tiếp ID kênh log vào đây để không mất khi Render restart
 LIST_MUSIC_CHANNEL_ID = 1536034205799284746
-MEMBER_COUNT_CHANNEL_ID = 1535272439079243857  # Có thể điền ID kênh thoại "Members: ..." hoặc để None (bot tự tìm kênh bắt đầu bằng "Members:")
+MEMBER_COUNT_CHANNEL_ID = None  # Có thể điền ID kênh thoại "Members: ..." hoặc để None (bot tự tìm kênh bắt đầu bằng "Members:")
 
 # --- CẤU HÌNH MIỄN NHIỄM ---
 IMMUNE_ROLE_NAMES = {
@@ -107,7 +107,7 @@ IMMUNE_ROLE_NAMES = {
     "V-VIP",
     "QUẢN TRỊ VIÊN",
     "MANAGER",
-    "BÉ NGOAN INF",
+    "CON CƯNG INF",
     "SERVER BOOSTER",
     "STAFF",
     "NGƯỜI PHÁN XỬ INF",
@@ -329,10 +329,6 @@ def is_immune(member: discord.Member) -> bool:
 
 
 def is_bot_busy_in_other_room(guild: discord.Guild, target_vc, actor: discord.Member) -> bool:
-    """
-    Kiểm tra bot có đang bận ở phòng call khác (còn thành viên thật) hay không.
-    Nếu có và người gọi KHÔNG phải Quản trị viên / miễn nhiễm -> trả về True để chặn.
-    """
     vc = guild.voice_client
     if vc and vc.is_connected() and vc.channel and vc.channel != target_vc:
         if any(not m.bot for m in vc.channel.members):
@@ -515,7 +511,7 @@ async def apply_punishment(message: discord.Message, severity: str, reason: str)
                 pass
 
             warn_embed = discord.Embed(
-                title="🛡️ HỆ THNG AN NINH MÁY CHỦ",
+                title="🛡️ HỆ THỐNG AN NINH MÁY CHỦ",
                 description=(
                     f"👤 **Thành viên:** {member.mention} (`{member.id}`)\n"
                     f"📌 **Kênh:** {channel.mention}\n"
@@ -1022,15 +1018,16 @@ async def play_next_in_queue(guild: discord.Guild):
                 pass
 
         is_hls = ".m3u8" in track["stream_url"]
-        before_opts = "" if is_hls else "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
+        before_opts = "-nostdin" if is_hls else "-nostdin -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
 
-        raw_source = discord.FFmpegPCMAudio(
+        # Dùng FFmpegOpusAudio để xuất thẳng luồng Opus 48kHz mượt mà, giảm tải CPU và chống tua nhanh
+        source = discord.FFmpegOpusAudio(
             track["stream_url"],
             executable=FFMPEG_EXECUTABLE,
+            bitrate=96,
             before_options=before_opts,
-            options="-vn"
+            options="-vn -af aresample=async=1,volume=0.8"
         )
-        source = discord.PCMVolumeTransformer(raw_source, volume=0.8)
         voice_client.play(source, after=after_playing)
 
         embed = discord.Embed(
@@ -1078,7 +1075,6 @@ async def play_next_in_queue(guild: discord.Guild):
 
 
 async def handle_music_link(message: discord.Message, url: str):
-    """Tự động vào room call và phát nhạc khi gửi link trực tiếp vào phần chat của phòng call."""
     guild = message.guild
     target_vc = message.channel
 
@@ -1136,11 +1132,9 @@ async def manage_voice_watcher(guild: discord.Guild):
 
     voice_client = guild.voice_client
 
-    # Nếu bot đang ở trong 1 phòng call và phòng đó vẫn còn người -> KHÔNG tự ý rời sang phòng khác
     if voice_client and voice_client.is_connected() and voice_client.channel:
         if any(not m.bot for m in voice_client.channel.members):
             return
-        # Nếu mọi người trong phòng đang nghe nhạc rời hết -> dừng nhạc & dọn hàng chờ
         if voice_client.is_playing() or voice_client.is_paused() or music_queues[guild.id]:
             music_queues[guild.id].clear()
             current_tracks.pop(guild.id, None)
@@ -1448,7 +1442,6 @@ async def on_message(message: discord.Message):
             await apply_punishment(message, severity, reason)
             return
 
-    # Phát nhạc tự động khi gửi link vào phần chat của bất kỳ phòng Voice / Stage nào
     if isinstance(message.channel, (discord.VoiceChannel, discord.StageChannel)):
         if not message.content.startswith("!"):
             match = MUSIC_URL_REGEX.search(message.content or "")
