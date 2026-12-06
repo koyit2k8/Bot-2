@@ -107,7 +107,7 @@ IMMUNE_ROLE_NAMES = {
     "V-VIP",
     "QUẢN TRỊ VIÊN",
     "MANAGER",
-    "CON CƯNG INF",
+    "BÉ NGOAN INF",
     "SERVER BOOSTER",
     "STAFF",
     "NGƯỜI PHÁN XỬ INF",
