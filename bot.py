@@ -503,10 +503,33 @@ async def apply_punishment(message: discord.Message, severity: str, reason: str)
             await channel.purge(
                 limit=10,
                 after=cutoff,
-                check=lambda m: m.author.id == member.id
+                check=lambda m: m.author.id == member.id and not m.author.bot
             )
         except Exception:
             pass
+
+    if severity == "mild" and user_violations[key] == 0:
+        user_violations[key] = 1
+        try:
+            await channel.send(
+                f"{member.mention} Bình tĩnh đi nào! Nếu chat nữa sẽ bị Block 10 phút"
+            )
+        except Exception as e:
+            print(f"Không thể gửi cảnh báo tại {channel}: {e}")
+
+        warn_embed = discord.Embed(
+            title="🛡️ HỆ THỐNG AN NINH MÁY CHỦ",
+            description=(
+                f"👤 **Thành viên:** {member.mention} (`{member.id}`)\n"
+                f"📌 **Kênh:** {channel.mention}\n"
+                f"⚠️ **Vi phạm:** {reason}\n"
+                f"⚖️ **Xử lý:** 💬 **NHẮC NHỞ LẦN ĐẦU** (Chưa Block)"
+            ),
+            color=discord.Color.gold()
+        )
+        warn_embed.set_footer(text=f"Xử lý tự động • {now_vn}")
+        await send_security_log(guild, warn_embed)
+        return
 
     if guild.me.top_role <= member.top_role:
         return
@@ -536,29 +559,7 @@ async def apply_punishment(message: discord.Message, severity: str, reason: str)
         user_violations[key] += 1
         count = user_violations[key]
 
-        if count == 1:
-            try:
-                await channel.send(
-                    f"{member.mention} Bình tĩnh đi nào! Nếu chat nữa sẽ bị Block 10 phút"
-                )
-            except Exception:
-                pass
-
-            warn_embed = discord.Embed(
-                title="🛡️ HỆ THỐNG AN NINH MÁY CHỦ",
-                description=(
-                    f"👤 **Thành viên:** {member.mention} (`{member.id}`)\n"
-                    f"📌 **Kênh:** {channel.mention}\n"
-                    f"⚠️ **Vi phạm:** {reason}\n"
-                    f"⚖️ **Xử lý:** 💬 **NHẮC NHỞ LẦN ĐẦU** (Chưa Block)"
-                ),
-                color=discord.Color.gold()
-            )
-            warn_embed.set_footer(text=f"Xử lý tự động • {now_vn}")
-            await send_security_log(guild, warn_embed)
-            return
-
-        elif count == 2:
+        if count == 2:
             duration = timedelta(minutes=10)
             duration_label = "10 phút"
             action_text = "🔇 **BLOCK (MUTE) 10 PHÚT** (Lần thứ 1)"
@@ -764,6 +765,25 @@ async def auto_mute_on_join(member: discord.Member, target_channel):
 # ==========================================
 # HỆ THỐNG PHÁT NHẠC TỰ ĐỘNG, PLAYLIST & KÊNH LIST MUSIC
 # ==========================================
+
+class PrebufferedFFmpegOpusAudio(discord.FFmpegOpusAudio):
+    """Nạp sẵn vài khung Opus đầu trước khi VoiceClient bắt đầu đếm giờ để tránh lỗi tua nhanh đoạn đầu."""
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._prebuffered = deque()
+
+    def prepare(self, frames: int = 3):
+        for _ in range(frames):
+            data = super().read()
+            if not data:
+                break
+            self._prebuffered.append(data)
+
+    def read(self) -> bytes:
+        if self._prebuffered:
+            return self._prebuffered.popleft()
+        return super().read()
+
 
 def find_list_music_channel(guild: discord.Guild):
     cid = list_music_channels.get(guild.id, LIST_MUSIC_CHANNEL_ID)
@@ -1336,6 +1356,31 @@ async def play_next_in_queue(guild: discord.Guild):
                 print(f"Bỏ qua bài lỗi ({track.get('webpage_url')}): {e}")
                 continue
 
+        is_hls = ".m3u8" in track["stream_url"]
+        before_opts = "-nostdin" if is_hls else "-nostdin -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
+
+        source = PrebufferedFFmpegOpusAudio(
+            track["stream_url"],
+            executable=FFMPEG_EXECUTABLE,
+            bitrate=64,
+            before_options=before_opts,
+            options="-vn -af volume=0.8"
+        )
+
+        # Nạp sẵn 3 khung Opus đầu trước khi VoiceClient.play() bắt đầu đồng hồ pacing
+        await asyncio.to_thread(source.prepare, 3)
+
+        if not voice_client.is_connected():
+            source.cleanup()
+            music_queues[guild.id].clear()
+            current_tracks.pop(guild.id, None)
+            return
+
+        if not source._prebuffered:
+            source.cleanup()
+            print(f"Bỏ qua bài không có dữ liệu âm thanh ({track.get('webpage_url')})")
+            continue
+
         current_tracks[guild.id] = track
 
         try:
@@ -1352,16 +1397,6 @@ async def play_next_in_queue(guild: discord.Guild):
             except Exception:
                 pass
 
-        is_hls = ".m3u8" in track["stream_url"]
-        before_opts = "-nostdin" if is_hls else "-nostdin -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
-
-        source = discord.FFmpegOpusAudio(
-            track["stream_url"],
-            executable=FFMPEG_EXECUTABLE,
-            bitrate=64,
-            before_options=before_opts,
-            options="-vn -af volume=0.8"
-        )
         voice_client.play(source, after=after_playing)
 
         embed = discord.Embed(
@@ -1778,6 +1813,7 @@ async def on_webhooks_update(channel):
 @bot.event
 async def on_ready():
     print(f"Bot An Ninh Cấp Cao & Phát Nhạc đã đăng nhập: {bot.user}")
+    bot.add_view(MusicControlView())
     for guild in bot.guilds:
         await update_member_count_channel(guild, force=True)
         await manage_voice_watcher(guild)
