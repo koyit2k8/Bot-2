@@ -1,6 +1,7 @@
 import discord
 from discord.ext import commands
 import asyncio
+import html
 import json
 import random
 import re
@@ -60,7 +61,7 @@ BASE_YTDL_OPTIONS = {
     "source_address": "0.0.0.0",
     "extractor_args": {
         "youtube": {
-            "player_client": ["android_vr", "tv", "web"]
+            "player_client": ["ios", "android_vr", "tv", "web"]
         }
     },
 }
@@ -76,6 +77,7 @@ YTDL_PLAYLIST_OPTIONS = {
 
 YTDL_SINGLE_OPTIONS = {
     **BASE_YTDL_OPTIONS,
+    "ignoreerrors": False,
     "noplaylist": True,
 }
 
@@ -83,7 +85,7 @@ ytdl_playlist = yt_dlp.YoutubeDL(YTDL_PLAYLIST_OPTIONS)
 ytdl_single = yt_dlp.YoutubeDL(YTDL_SINGLE_OPTIONS)
 
 MUSIC_URL_REGEX = re.compile(
-    r"(https?://(?:www\.|m\.|music\.|open\.|on\.)?(?:youtube\.com|youtu\.be|soundcloud\.com|spotify\.com)/[^\s>]+)",
+    r"(https?://(?:www\.|m\.|music\.|open\.|on\.)?(?:youtube\.com|youtu\.be|soundcloud\.com|spotify\.com|spotify\.link)/[^\s>]+)",
     re.IGNORECASE
 )
 
@@ -106,15 +108,15 @@ IMMUNE_ROLE_NAMES = {
     "CREATOR",
     "V-VIP",
     "QUẢN TRỊ VIÊN",
-    "MANAGER",
+    "MEMBER INF",
     "BÉ NGOAN INF",
     "SERVER BOOSTER",
-    "STAFF",
+    "KIỂM DUYỆT VIÊN",
     "NGƯỜI PHÁN XỬ INF",
 }
 IMMUNE_ROLE_NAMES_LOWER = {name.strip().lower() for name in IMMUNE_ROLE_NAMES}
 
-BOT_CALL_CONTROL_ROLES = {"QUẢN TRỊ VIÊN", "CREATOR", "MANAGER"}
+BOT_CALL_CONTROL_ROLES = {"QUẢN TRỊ VIÊN", "CREATOR", "KIỂM DUYỆT VIÊN"}
 BOT_CALL_CONTROL_ROLES_LOWER = {name.strip().lower() for name in BOT_CALL_CONTROL_ROLES}
 
 MILD_BAD_WORDS = [
@@ -345,7 +347,7 @@ def can_control_bot_room(member: discord.Member) -> bool:
 
 
 def has_room_admin_in_channel(channel) -> bool:
-    """Chỉ True khi trong phòng có ít nhất 1 Admin cầm 3 role kiểm soát (QUẢN TRỊ VIÊN, CREATOR, MANAGER)."""
+    """Chỉ True khi trong phòng có ít nhất 1 Admin cầm 3 role kiểm soát (QUẢN TRỊ VIÊN, CREATOR, KIỂM DUYỆT VIÊN)."""
     if not channel:
         return False
     return any((not m.bot) and can_control_bot_room(m) for m in channel.members)
@@ -660,7 +662,7 @@ class VoiceAutoMuteControlView(discord.ui.View):
     async def toggle_mute_callback(self, interaction: discord.Interaction):
         if not isinstance(interaction.user, discord.Member) or not can_control_bot_room(interaction.user):
             await interaction.response.send_message(
-                "❌ Chỉ **QUẢN TRỊ VIÊN**, **CREATOR** hoặc **MANAGER** mới có quyền bấm nút mở / khóa mic này!",
+                "❌ Chỉ **QUẢN TRỊ VIÊN**, **CREATOR** hoặc **KIỂM DUYỆT VIÊN** mới có quyền bấm nút mở / khóa mic này!",
                 ephemeral=True
             )
             return
@@ -752,7 +754,7 @@ async def auto_mute_on_join(member: discord.Member, target_channel):
             await target_channel.send(
                 content=(
                     f"🔇 Đã tự động **mute mic** người dùng {member.mention} khi tham gia phòng call.\n"
-                    f"*(Chỉ **QUẢN TRỊ VIÊN**, **CREATOR** hoặc **MANAGER** mới có quyền bấm nút mở/khóa mic bên dưới)*"
+                    f"*(Chỉ **QUẢN TRỊ VIÊN**, **CREATOR** hoặc **KIỂM DUYỆT VIÊN** mới có quyền bấm nút mở/khóa mic bên dưới)*"
                 ),
                 view=view
             )
@@ -807,7 +809,7 @@ def _build_label_from_msg(msg: discord.Message, url: str) -> tuple:
         source_name = "SoundCloud"
     elif "youtube.com" in lower_u or "youtu.be" in lower_u:
         source_name = "YouTube"
-    elif "spotify.com" in lower_u:
+    elif "spotify.com" in lower_u or "spotify.link" in lower_u:
         source_name = "Spotify"
 
     if msg.embeds and msg.embeds[0].title:
@@ -828,13 +830,14 @@ async def collect_list_music_menu_items(list_channel: discord.TextChannel) -> li
         if msg.author.bot:
             continue
         for match in MUSIC_URL_REGEX.findall(msg.content or ""):
-            if match not in seen:
-                seen.add(match)
-                label, desc = _build_label_from_msg(msg, match)
+            clean_match = match.rstrip(").,;")
+            if clean_match not in seen:
+                seen.add(clean_match)
+                label, desc = _build_label_from_msg(msg, clean_match)
                 items.append({
                     "label": label,
                     "description": desc,
-                    "url": match,
+                    "url": clean_match,
                 })
     return items
 
@@ -847,9 +850,10 @@ async def collect_list_music_tracks(list_channel: discord.TextChannel, requester
         if msg.author.bot:
             continue
         for match in MUSIC_URL_REGEX.findall(msg.content or ""):
-            if match not in seen:
-                seen.add(match)
-                urls.append(match)
+            clean_match = match.rstrip(").,;")
+            if clean_match not in seen:
+                seen.add(clean_match)
+                urls.append(clean_match)
 
     tracks = []
     for url in urls:
@@ -907,7 +911,7 @@ async def start_single_or_playlist_from_list(guild: discord.Guild, voice_channel
         return
 
     for t in tracks:
-        if t.get("title") in ("Bài hát trong danh sách", "Bài hát không rõ tên") and fallback_title:
+        if t.get("title") in ("Bài hát trong danh sách", "Bài hát không rõ tên", "Bài hát từ YouTube") and fallback_title:
             t["title"] = fallback_title
         t["requester"] = requester
         t["text_channel"] = notify_channel
@@ -1102,7 +1106,7 @@ class MusicControlView(discord.ui.View):
             await interaction.response.send_message("❌ Bạn cần ở trong cùng phòng call với bot để điều khiển nhạc!", ephemeral=True)
             return False
 
-        # Chỉ người yêu cầu bài hát đang phát hoặc 3 role Admin (QUẢN TRỊ VIÊN, CREATOR, MANAGER) mới được điều khiển nút
+        # Chỉ người yêu cầu bài hát đang phát hoặc 3 role Admin (QUẢN TRỊ VIÊN, CREATOR, KIỂM DUYỆT VIÊN) mới được điều khiển nút
         if isinstance(interaction.user, discord.Member) and can_control_bot_room(interaction.user):
             return True
 
@@ -1113,12 +1117,12 @@ class MusicControlView(discord.ui.View):
 
         if requester:
             await interaction.response.send_message(
-                f"❌ Chỉ {requester.mention} (người yêu cầu phát nhạc) hoặc **QUẢN TRỊ VIÊN**, **CREATOR**, **MANAGER** mới có quyền điều khiển các nút này!",
+                f"❌ Chỉ {requester.mention} (người yêu cầu phát nhạc) hoặc **QUẢN TRỊ VIÊN**, **CREATOR**, **KIỂM DUYỆT VIÊN** mới có quyền điều khiển các nút này!",
                 ephemeral=True
             )
         else:
             await interaction.response.send_message(
-                "❌ Chỉ người yêu cầu phát nhạc hoặc **QUẢN TRỊ VIÊN**, **CREATOR**, **MANAGER** mới có quyền điều khiển các nút này!",
+                "❌ Chỉ người yêu cầu phát nhạc hoặc **QUẢN TRỊ VIÊN**, **CREATOR**, **KIỂM DUYỆT VIÊN** mới có quyền điều khiển các nút này!",
                 ephemeral=True
             )
         return False
@@ -1209,47 +1213,140 @@ def fetch_oembed_title(oembed_endpoint: str, target_url: str) -> str:
         return data.get("title", "").strip()
 
 
+def fetch_spotify_search_query(url: str) -> tuple:
+    """Trả về (resolved_url, search_query, display_title) cho link Spotify (hỗ trợ cả spotify.link)."""
+    resolved_url = url
+    html_text = ""
+    try:
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                "Accept-Language": "en-US,en;q=0.9",
+            }
+        )
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            resolved_url = resp.geturl() or url
+            html_text = resp.read(250000).decode("utf-8", errors="ignore")
+    except Exception:
+        pass
+
+    title = ""
+    try:
+        title = fetch_oembed_title("https://open.spotify.com/oembed", resolved_url)
+    except Exception:
+        pass
+
+    artist = ""
+    if html_text:
+        if not title:
+            m_title = re.search(r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']', html_text, re.IGNORECASE)
+            if m_title:
+                title = html.unescape(m_title.group(1)).strip()
+
+        m_desc = re.search(r'<meta[^>]+property=["\']og:description["\'][^>]+content=["\']([^"\']+)["\']', html_text, re.IGNORECASE)
+        if m_desc:
+            desc = html.unescape(m_desc.group(1)).strip()
+            if "·" in desc:
+                first_part = desc.split("·")[0].strip()
+                first_part = re.sub(r"^Listen to .*? on Spotify\.\s*", "", first_part, flags=re.IGNORECASE).strip()
+                if first_part and first_part.lower() not in title.lower():
+                    artist = first_part
+
+    if not title and html_text:
+        m_page = re.search(r"<title>(.*?)</title>", html_text, re.IGNORECASE | re.DOTALL)
+        if m_page:
+            raw_t = html.unescape(m_page.group(1)).strip()
+            raw_t = re.sub(r"\s*\|\s*Spotify\s*$", "", raw_t, flags=re.IGNORECASE)
+            title = raw_t.strip()
+
+    query = f"{title} {artist}".strip() if artist else title
+    return resolved_url, query, (title or query)
+
+
+def fetch_youtube_title_fallback(url: str) -> str:
+    """Lấy tiêu đề video YouTube qua oEmbed / noEmbed / HTML title khi yt-dlp bị chặn IP trên Render."""
+    for endpoint in ("https://www.youtube.com/oembed", "https://noembed.com/embed"):
+        try:
+            t = fetch_oembed_title(endpoint, url)
+            if t:
+                return t
+        except Exception:
+            pass
+
+    try:
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+        )
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            raw = resp.read(200000).decode("utf-8", errors="ignore")
+            m = re.search(r"<title>(.*?)</title>", raw, re.IGNORECASE | re.DOTALL)
+            if m:
+                t = html.unescape(m.group(1)).strip()
+                t = re.sub(r"\s*-\s*YouTube\s*$", "", t, flags=re.IGNORECASE).strip()
+                if t and t.lower() != "youtube":
+                    return t
+    except Exception:
+        pass
+    return ""
+
+
+def _ytdl_extract_valid(query_or_url: str) -> dict:
+    """Trích xuất stream hợp lệ (kiểm tra chắc chắn có stream URL, không nuốt lỗi thầm lặng)."""
+    info = ytdl_single.extract_info(query_or_url, download=False)
+    if not info:
+        raise ValueError("Không có dữ liệu trả về.")
+
+    if "entries" in info:
+        entries = [e for e in (info.get("entries") or []) if e and e.get("url")]
+        if not entries:
+            raise ValueError("Không tìm thấy nguồn phát hợp lệ.")
+        info = entries[0]
+
+    if not info.get("url"):
+        raise ValueError("Thiếu đường dẫn stream âm thanh.")
+    return info
+
+
 def resolve_single_stream(url: str, fallback_title: str = "") -> dict:
     lower_url = url.lower()
     note = ""
+    display_fallback = fallback_title
 
-    if "spotify.com" in lower_url:
-        title = fallback_title if (fallback_title and fallback_title not in ("Đang tải từ Spotify...", "Bài hát trong List Music")) else fetch_oembed_title("https://open.spotify.com/oembed", url)
-        if not title:
+    if "spotify.com" in lower_url or "spotify.link" in lower_url:
+        if fallback_title and fallback_title not in ("Đang tải từ Spotify...", "Bài hát trong List Music", "Bài hát từ Spotify"):
+            search_query = fallback_title
+            display_fallback = fallback_title
+        else:
+            _, search_query, display_title = fetch_spotify_search_query(url)
+            display_fallback = display_title or fallback_title
+
+        if not search_query:
             raise ValueError("Không thể đọc tên bài hát từ link Spotify này.")
+
         try:
-            info = ytdl_single.extract_info(f"ytsearch1:{title}", download=False)
+            info = _ytdl_extract_valid(f"ytsearch1:{search_query}")
         except Exception:
-            info = ytdl_single.extract_info(f"scsearch1:{title}", download=False)
+            info = _ytdl_extract_valid(f"scsearch1:{search_query}")
             note = " (tìm qua SoundCloud)"
     elif "youtube.com" in lower_url or "youtu.be" in lower_url:
         try:
-            info = ytdl_single.extract_info(url, download=False)
+            info = _ytdl_extract_valid(url)
         except Exception as yt_err:
-            title = fallback_title if (fallback_title and fallback_title != "Bài hát trong List Music") else ""
+            title = fallback_title if (fallback_title and fallback_title not in ("Bài hát trong List Music", "Bài hát từ YouTube", "Bài hát không rõ tên")) else ""
             if not title:
-                try:
-                    title = fetch_oembed_title("https://www.youtube.com/oembed", url)
-                except Exception:
-                    pass
+                title = fetch_youtube_title_fallback(url)
             if not title:
                 raise yt_err
-            info = ytdl_single.extract_info(f"scsearch1:{title}", download=False)
+            display_fallback = title
+            info = _ytdl_extract_valid(f"scsearch1:{title}")
             note = " (tự động phát từ SoundCloud)"
     else:
-        info = ytdl_single.extract_info(url, download=False)
-
-    if not info:
-        raise ValueError("Không thể trích xuất dữ liệu bài hát.")
-
-    if "entries" in info:
-        entries = [e for e in info["entries"] if e]
-        if not entries:
-            raise ValueError("Không tìm thấy bài hát phù hợp.")
-        info = entries[0]
+        info = _ytdl_extract_valid(url)
 
     return {
-        "title": (info.get("title") or fallback_title or "Bài hát không rõ tên") + note,
+        "title": (info.get("title") or display_fallback or "Bài hát không rõ tên") + note,
         "stream_url": info["url"],
         "webpage_url": info.get("webpage_url", url),
         "duration": info.get("duration") or 0,
@@ -1259,16 +1356,37 @@ def resolve_single_stream(url: str, fallback_title: str = "") -> dict:
 def extract_tracks_fast(url: str) -> list:
     lower_url = url.lower()
 
-    if "spotify.com" in lower_url:
+    if "spotify.com" in lower_url or "spotify.link" in lower_url:
+        resolved_url, search_query, display_title = fetch_spotify_search_query(url)
         return [{
-            "title": "Đang tải từ Spotify...",
+            "title": display_title or search_query or "Đang tải từ Spotify...",
             "stream_url": None,
-            "webpage_url": url,
+            "webpage_url": resolved_url or url,
             "duration": 0,
         }]
 
-    info = ytdl_playlist.extract_info(url, download=False)
+    info = None
+    try:
+        info = ytdl_playlist.extract_info(url, download=False)
+    except Exception:
+        info = None
+
     if not info:
+        if "youtube.com" in lower_url or "youtu.be" in lower_url:
+            yt_title = fetch_youtube_title_fallback(url)
+            if yt_title:
+                return [{
+                    "title": yt_title,
+                    "stream_url": None,
+                    "webpage_url": url,
+                    "duration": 0,
+                }]
+            return [{
+                "title": "Bài hát từ YouTube",
+                "stream_url": None,
+                "webpage_url": url,
+                "duration": 0,
+            }]
         raise ValueError("Không thể đọc dữ liệu từ đường dẫn này.")
 
     if "entries" in info:
@@ -1288,6 +1406,15 @@ def extract_tracks_fast(url: str) -> list:
                 "duration": entry.get("duration") or 0,
             })
         if not tracks:
+            if "youtube.com" in lower_url or "youtu.be" in lower_url:
+                yt_title = fetch_youtube_title_fallback(url)
+                if yt_title:
+                    return [{
+                        "title": yt_title,
+                        "stream_url": None,
+                        "webpage_url": url,
+                        "duration": 0,
+                    }]
             raise ValueError("Danh sách phát không có bài hát khả dụng.")
         return tracks
 
@@ -1354,6 +1481,11 @@ async def play_next_in_queue(guild: discord.Guild):
                 track.update(resolved)
             except Exception as e:
                 print(f"Bỏ qua bài lỗi ({track.get('webpage_url')}): {e}")
+                try:
+                    if track.get("text_channel") and not track.get("from_list_music"):
+                        await track["text_channel"].send(f"⚠️ Không thể phát bài `{track.get('title') or track.get('webpage_url')}`: `{e}`")
+                except Exception:
+                    pass
                 continue
 
         is_hls = ".m3u8" in track["stream_url"]
@@ -1448,6 +1580,7 @@ async def play_next_in_queue(guild: discord.Guild):
 async def handle_music_link(message: discord.Message, url: str):
     guild = message.guild
     target_vc = message.channel
+    clean_url = url.rstrip(").,;")
 
     if is_bot_busy_in_other_room(guild, target_vc, message.author):
         await message.channel.send(BUSY_ROOM_MSG)
@@ -1472,7 +1605,7 @@ async def handle_music_link(message: discord.Message, url: str):
     last_music_text_channel[guild.id] = message.channel
 
     try:
-        tracks = await asyncio.to_thread(extract_tracks_fast, url)
+        tracks = await asyncio.to_thread(extract_tracks_fast, clean_url)
     except Exception as e:
         await message.channel.send(f"❌ Không thể phát link nhạc này: `{e}`")
         return
@@ -1570,6 +1703,7 @@ async def punish_voice_spammer(member: discord.Member, reason: str):
 
     try:
         if member.voice and member.voice.channel:
+            BOT_VOICE_EDIT_BYPASS[key] = now.timestamp() + 5.0
             await member.edit(mute=True, deafen=True, reason=f"[Voice-Security] {reason}")
             await member.move_to(None, reason=f"[Voice-Security] {reason}")
     except Exception as e:
@@ -1613,25 +1747,13 @@ async def punish_voice_spammer(member: discord.Member, reason: str):
     await send_security_log(guild, log_embed)
 
 
-@bot.event
-async def on_socket_raw_receive(msg):
-    if not isinstance(msg, str) or "VOICE_CHANNEL_EFFECT_SEND" not in msg:
-        return
-
+async def _process_soundboard_event(data: dict):
     try:
-        payload = json.loads(msg)
-    except Exception:
+        guild_id = int(data.get("guild_id") or 0)
+        user_id = int(data.get("user_id") or 0)
+    except (TypeError, ValueError):
         return
 
-    if payload.get("t") != "VOICE_CHANNEL_EFFECT_SEND":
-        return
-
-    data = payload.get("d") or {}
-    if data.get("sound_id") is None:
-        return
-
-    guild_id = int(data.get("guild_id", 0))
-    user_id = int(data.get("user_id", 0))
     guild = bot.get_guild(guild_id)
     if not guild or not user_id:
         return
@@ -1659,6 +1781,34 @@ async def on_socket_raw_receive(msg):
             member,
             f"Spam âm thanh Soundboard liên tục ({len(recent)} lần/{SOUNDBOARD_SPAM_WINDOW}s)"
         )
+
+
+@bot.event
+async def on_socket_raw_receive(msg):
+    if isinstance(msg, bytes):
+        if b"VOICE_CHANNEL_EFFECT_SEND" not in msg:
+            return
+        try:
+            msg = msg.decode("utf-8", errors="ignore")
+        except Exception:
+            return
+    elif not isinstance(msg, str) or "VOICE_CHANNEL_EFFECT_SEND" not in msg:
+        return
+
+    try:
+        payload = json.loads(msg)
+    except Exception:
+        return
+
+    if payload.get("t") != "VOICE_CHANNEL_EFFECT_SEND":
+        return
+
+    data = payload.get("d") or {}
+    if data.get("sound_id") is None:
+        return
+
+    # Chạy bất đồng bộ qua create_task để không bao giờ chặn luồng gateway khi đang phát nhạc
+    asyncio.create_task(_process_soundboard_event(data))
 
 
 @bot.event
@@ -2000,7 +2150,7 @@ async def join_voice(ctx):
 @bot.command(name="leave")
 async def leave_voice(ctx):
     if not can_control_bot_room(ctx.author):
-        await ctx.send("❌ Chỉ **QUẢN TRỊ VIÊN**, **CREATOR** hoặc **MANAGER** mới có quyền kết thúc / cho bot rời phòng call!")
+        await ctx.send("❌ Chỉ **QUẢN TRỊ VIÊN**, **CREATOR** hoặc **KIỂM DUYỆT VIÊN** mới có quyền kết thúc / cho bot rời phòng call!")
         return
 
     manual_voice_room.pop(ctx.guild.id, None)
