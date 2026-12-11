@@ -1,5 +1,5 @@
 import discord
-from discord.ext import commands
+from discord.ext import commands, tasks
 import asyncio
 import html
 import json
@@ -11,6 +11,7 @@ import urllib.request
 from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 import os
+import sys
 from flask import Flask
 from threading import Thread
 import yt_dlp
@@ -22,12 +23,13 @@ VN_TZ = timezone(timedelta(hours=7))
 app = Flask('')
 
 @app.route('/')
+@app.route('/health')
 def home():
-    return "Bot Security Pro & Music is running 24/7!"
+    return "Bot Security Pro & Music is running 24/7!", 200
 
 def run_web():
     port = int(os.environ.get("PORT", 10000))
-    app.run(host='0.0.0.0', port=port, use_reloader=False)
+    app.run(host='0.0.0.0', port=port, use_reloader=False, threaded=True)
 
 def keep_alive():
     t = Thread(target=run_web, daemon=True)
@@ -114,10 +116,16 @@ IMMUNE_ROLE_NAMES = {
     "KIỂM DUYỆT VIÊN",
     "NGƯỜI PHÁN XỬ INF",
 }
-IMMUNE_ROLE_NAMES_LOWER = {name.strip().lower() for name in IMMUNE_ROLE_NAMES}
 
 BOT_CALL_CONTROL_ROLES = {"QUẢN TRỊ VIÊN", "CREATOR", "KIỂM DUYỆT VIÊN"}
-BOT_CALL_CONTROL_ROLES_LOWER = {name.strip().lower() for name in BOT_CALL_CONTROL_ROLES}
+
+
+def _normalize_role_text(text: str) -> str:
+    return re.sub(r"\s+", " ", unicodedata.normalize("NFKC", text or "")).strip().lower()
+
+
+IMMUNE_ROLE_NAMES_LOWER = {_normalize_role_text(name) for name in IMMUNE_ROLE_NAMES}
+BOT_CALL_CONTROL_ROLES_LOWER = {_normalize_role_text(name) for name in BOT_CALL_CONTROL_ROLES}
 
 MILD_BAD_WORDS = [
     # Từ khóa cũ của bạn
@@ -221,6 +229,7 @@ intents.message_content = True
 intents.voice_states = True
 
 bot = commands.Bot(command_prefix="!", intents=intents, enable_debug_events=True)
+bot._persistent_initialized = False
 
 welcome_channels = {}
 goodbye_channels = {}
@@ -263,6 +272,46 @@ AUTO_MUTE_SEMAPHORE = asyncio.Semaphore(3)
 
 
 # ==========================================
+# DỌN DẸP BỘ NHỚ ĐỊNH KỲ (TREO 24/24 KHÔNG TRÀN RAM)
+# ==========================================
+
+@tasks.loop(minutes=30)
+async def cleanup_runtime_caches():
+    now_dt = datetime.now(timezone.utc)
+    now_ts = now_dt.timestamp()
+
+    for key, ts in list(BOT_VOICE_EDIT_BYPASS.items()):
+        if now_ts > ts + 60:
+            BOT_VOICE_EDIT_BYPASS.pop(key, None)
+
+    for cache_dict in (punishment_cooldown, anti_nuke_cooldown, voice_punish_cooldown):
+        for key, dt in list(cache_dict.items()):
+            if (now_dt - dt).total_seconds() > 600:
+                cache_dict.pop(key, None)
+
+    for dq_map, max_age in (
+        (user_msg_timestamps, 120),
+        (soundboard_spam, 120),
+        (voice_spam_actions, 120),
+        (join_timestamps, 300),
+        (nuke_actions, 300),
+    ):
+        for key in list(dq_map.keys()):
+            dq = dq_map[key]
+            while dq and (now_dt - dq[0]).total_seconds() > max_age:
+                dq.popleft()
+            if not dq:
+                dq_map.pop(key, None)
+
+    for key in list(user_recent_contents.keys()):
+        dq = user_recent_contents[key]
+        while dq and (now_dt - dq[0][0]).total_seconds() > 120:
+            dq.popleft()
+        if not dq:
+            user_recent_contents.pop(key, None)
+
+
+# ==========================================
 # HÀM AUTO CẬP NHẬT SỐ THÀNH VIÊN (MEMBERS COUNT)
 # ==========================================
 
@@ -293,12 +342,13 @@ async def update_member_count_channel(guild: discord.Guild, force: bool = False)
     now = datetime.now(timezone.utc)
     last_edit = last_member_count_edit.get(guild.id)
 
-    if not force and last_edit and (now - last_edit).total_seconds() < 300:
+    # Discord giới hạn đổi tên kênh tối đa 2 lần / 10 phút -> giữ giãn cách 600s để tránh bị 429 Rate Limit
+    if not force and last_edit and (now - last_edit).total_seconds() < 600:
         existing_task = pending_member_count_tasks.get(guild.id)
         if existing_task and not existing_task.done():
             return
 
-        wait_seconds = 305 - (now - last_edit).total_seconds()
+        wait_seconds = 605 - (now - last_edit).total_seconds()
 
         async def _deferred_update():
             try:
@@ -313,6 +363,8 @@ async def update_member_count_channel(guild: discord.Guild, force: bool = False)
     try:
         last_member_count_edit[guild.id] = now
         await ch.edit(name=target_name, reason="Auto cập nhật số thành viên")
+    except discord.HTTPException as e:
+        print(f"Tạm hoãn cập nhật kênh Members ở {guild.name} (tránh rate-limit): {e}")
     except Exception as e:
         print(f"Không thể cập nhật kênh Members ở {guild.name}: {e}")
 
@@ -320,6 +372,16 @@ async def update_member_count_channel(guild: discord.Guild, force: bool = False)
 # ==========================================
 # HÀM HỖ TRỢ AN NINH & KIỂM TRA QUYỀN
 # ==========================================
+
+def _role_matches_any(role_name: str, target_set_lower: set) -> bool:
+    norm = _normalize_role_text(role_name)
+    if not norm:
+        return False
+    if norm in target_set_lower:
+        return True
+    # Hỗ trợ trường hợp tên Role trên Discord có kèm emoji/icon hoặc ký tự trang trí (VD: "👑 CREATOR", "🛡️ QUẢN TRỊ VIÊN")
+    return any(target in norm for target in target_set_lower)
+
 
 def is_immune(member: discord.Member) -> bool:
     if not isinstance(member, discord.Member):
@@ -330,10 +392,7 @@ def is_immune(member: discord.Member) -> bool:
         return True
     if member.guild_permissions.administrator or member.guild_permissions.manage_guild:
         return True
-    for role in member.roles:
-        if role.name.strip().lower() in IMMUNE_ROLE_NAMES_LOWER:
-            return True
-    return False
+    return any(_role_matches_any(role.name, IMMUNE_ROLE_NAMES_LOWER) for role in member.roles)
 
 
 def can_control_bot_room(member: discord.Member) -> bool:
@@ -343,7 +402,7 @@ def can_control_bot_room(member: discord.Member) -> bool:
         return True
     if member.guild_permissions.administrator:
         return True
-    return any(r.name.strip().lower() in BOT_CALL_CONTROL_ROLES_LOWER for r in member.roles)
+    return any(_role_matches_any(r.name, BOT_CALL_CONTROL_ROLES_LOWER) for r in member.roles)
 
 
 def has_room_admin_in_channel(channel) -> bool:
@@ -628,94 +687,135 @@ async def apply_punishment(message: discord.Message, severity: str, reason: str)
 
 
 # ==========================================
-# HỆ THỐNG AUTO-MUTE & NÚT ĐIỀU KHIỂN MIC PHÒNG ADMIN (3 ROLE)
+# HỆ THỐNG AUTO-MUTE & NÚT ĐIỀU KHIỂN MIC PHÒNG ADMIN (PERSISTENT 24/7)
 # ==========================================
 
 class VoiceAutoMuteControlView(discord.ui.View):
+    """View tạo nút Mở/Khóa mic; việc xử lý bấm nút chạy qua on_interaction nên hoạt động vĩnh viễn kể cả sau khi bot restart."""
     def __init__(self, target_id: int, channel_id: int, is_muted: bool = True):
         super().__init__(timeout=None)
-        self.target_id = target_id
-        self.channel_id = channel_id
-        self.is_muted = is_muted
-        self.nonce = int(datetime.now(timezone.utc).timestamp() * 1000)
-        self._sync_button()
-
-    def _sync_button(self):
-        self.clear_items()
-        if self.is_muted:
+        custom_id = f"automute_toggle:{channel_id}:{target_id}"
+        if is_muted:
             btn = discord.ui.Button(
                 label="Mở mute mic",
                 emoji="🔊",
                 style=discord.ButtonStyle.success,
-                custom_id=f"automute_toggle:{self.channel_id}:{self.target_id}:{self.nonce}"
+                custom_id=custom_id
             )
         else:
             btn = discord.ui.Button(
                 label="Mute mic lại",
                 emoji="🔇",
                 style=discord.ButtonStyle.danger,
-                custom_id=f"automute_toggle:{self.channel_id}:{self.target_id}:{self.nonce}"
+                custom_id=custom_id
             )
-        btn.callback = self.toggle_mute_callback
         self.add_item(btn)
 
-    async def toggle_mute_callback(self, interaction: discord.Interaction):
-        if not isinstance(interaction.user, discord.Member) or not can_control_bot_room(interaction.user):
-            await interaction.response.send_message(
-                "❌ Chỉ **QUẢN TRỊ VIÊN**, **CREATOR** hoặc **KIỂM DUYỆT VIÊN** mới có quyền bấm nút mở / khóa mic này!",
-                ephemeral=True
-            )
-            return
 
-        guild = interaction.guild
-        target = guild.get_member(self.target_id)
-        if not target or not target.voice or not target.voice.channel:
-            await interaction.response.send_message(
-                "⚠️ Thành viên này hiện không còn ở trong Room Call.",
-                ephemeral=True
-            )
-            return
+async def handle_automute_button_interaction(interaction: discord.Interaction, custom_id: str):
+    parts = custom_id.split(":")
+    if len(parts) < 3:
+        return
 
-        if guild.me.top_role <= target.top_role:
-            await interaction.response.send_message(
-                "❌ Bot không thể chỉnh mic thành viên có Role cao hơn hoặc bằng bot.",
-                ephemeral=True
-            )
-            return
+    try:
+        channel_id = int(parts[1])
+        target_id = int(parts[2])
+    except ValueError:
+        await interaction.response.send_message("❌ Dữ liệu nút không hợp lệ.", ephemeral=True)
+        return
 
-        new_mute_state = not self.is_muted
-        BOT_VOICE_EDIT_BYPASS[(guild.id, target.id)] = datetime.now(timezone.utc).timestamp() + 4.0
+    guild = interaction.guild
+    if not guild:
+        return
 
+    actor = guild.get_member(interaction.user.id) or interaction.user
+    if not isinstance(actor, discord.Member):
         try:
-            await target.edit(
-                mute=new_mute_state,
-                reason=f"{'Mute mic lại' if new_mute_state else 'Mở mute mic'} bởi {interaction.user}"
-            )
-        except discord.Forbidden:
-            await interaction.response.send_message(
-                "❌ Bot thiếu quyền `Mute Members` để chỉnh mic thành viên này.",
-                ephemeral=True
-            )
-            return
-        except Exception as e:
-            await interaction.response.send_message(f"❌ Lỗi khi thao tác mic: `{e}`", ephemeral=True)
-            return
+            actor = await guild.fetch_member(interaction.user.id)
+        except Exception:
+            actor = None
 
-        self.is_muted = new_mute_state
-        self._sync_button()
+    if not actor or not can_control_bot_room(actor):
+        await interaction.response.send_message(
+            "❌ Chỉ **QUẢN TRỊ VIÊN**, **CREATOR** hoặc **KIỂM DUYỆT VIÊN** mới có quyền bấm nút mở / khóa mic này!",
+            ephemeral=True
+        )
+        return
 
-        if new_mute_state:
-            content = (
-                f"🔇 {interaction.user.mention} đã **mute mic lại** người dùng {target.mention}.\n"
-                f"Bấm nút bên dưới nếu muốn mở lại mic:"
-            )
-        else:
-            content = (
-                f"🔊 {interaction.user.mention} đã **mở mute mic** cho người dùng {target.mention}.\n"
-                f"Nếu cần khóa lại mic của {target.mention}, bấm nút bên dưới:"
-            )
+    target = guild.get_member(target_id)
+    if target is None:
+        try:
+            target = await guild.fetch_member(target_id)
+        except Exception:
+            target = None
 
-        await interaction.response.edit_message(content=content, view=self)
+    if not target or not target.voice or not target.voice.channel:
+        await interaction.response.send_message(
+            "⚠️ Thành viên này hiện không còn ở trong Room Call.",
+            ephemeral=True
+        )
+        return
+
+    if guild.me.top_role <= target.top_role:
+        await interaction.response.send_message(
+            "❌ Bot không thể chỉnh mic thành viên có Role cao hơn hoặc bằng bot.",
+            ephemeral=True
+        )
+        return
+
+    # Đảo ngược trạng thái mute thực tế hiện tại của thành viên
+    new_mute_state = not bool(target.voice.mute)
+    BOT_VOICE_EDIT_BYPASS[(guild.id, target.id)] = datetime.now(timezone.utc).timestamp() + 4.0
+
+    try:
+        await target.edit(
+            mute=new_mute_state,
+            reason=f"{'Mute mic lại' if new_mute_state else 'Mở mute mic'} bởi {actor}"
+        )
+    except discord.Forbidden:
+        await interaction.response.send_message(
+            "❌ Bot thiếu quyền `Mute Members` để chỉnh mic thành viên này.",
+            ephemeral=True
+        )
+        return
+    except Exception as e:
+        await interaction.response.send_message(f"❌ Lỗi khi thao tác mic: `{e}`", ephemeral=True)
+        return
+
+    new_view = VoiceAutoMuteControlView(
+        target_id=target.id,
+        channel_id=target.voice.channel.id if target.voice.channel else channel_id,
+        is_muted=new_mute_state
+    )
+
+    if new_mute_state:
+        content = (
+            f"🔇 {actor.mention} đã **mute mic lại** người dùng {target.mention}.\n"
+            f"Bấm nút bên dưới nếu muốn mở lại mic:"
+        )
+    else:
+        content = (
+            f"🔊 {actor.mention} đã **mở mute mic** cho người dùng {target.mention}.\n"
+            f"Nếu cần khóa lại mic của {target.mention}, bấm nút bên dưới:"
+        )
+
+    await interaction.response.edit_message(content=content, view=new_view)
+
+
+@bot.event
+async def on_interaction(interaction: discord.Interaction):
+    if interaction.type == discord.InteractionType.component:
+        custom_id = (interaction.data or {}).get("custom_id", "")
+        if isinstance(custom_id, str) and custom_id.startswith("automute_toggle:"):
+            try:
+                await handle_automute_button_interaction(interaction, custom_id)
+            except Exception as e:
+                print(f"Lỗi xử lý nút automute_toggle: {e}")
+                if not interaction.response.is_done():
+                    try:
+                        await interaction.response.send_message("❌ Có lỗi xảy ra khi thao tác nút mic.", ephemeral=True)
+                    except Exception:
+                        pass
 
 
 async def auto_mute_on_join(member: discord.Member, target_channel):
@@ -826,7 +926,7 @@ async def collect_list_music_menu_items(list_channel: discord.TextChannel) -> li
     """Lấy danh sách nhanh các link nhạc trong kênh List Music để hiển thị Dropdown."""
     items = []
     seen = set()
-    async for msg in list_channel.history(limit=200, oldest_first=True):
+    async for msg in list_channel.history(limit=100, oldest_first=True):
         if msg.author.bot:
             continue
         for match in MUSIC_URL_REGEX.findall(msg.content or ""):
@@ -1098,34 +1198,59 @@ class MusicControlView(discord.ui.View):
         super().__init__(timeout=None)
 
     async def _check_music_control(self, interaction: discord.Interaction) -> bool:
-        vc = interaction.guild.voice_client if interaction.guild else None
+        guild = interaction.guild
+        if not guild:
+            return False
+
+        vc = guild.voice_client
         if not vc or not vc.is_connected():
             await interaction.response.send_message("ℹ️ Bot hiện không phát nhạc trong phòng call nào.", ephemeral=True)
             return False
-        if not interaction.user.voice or interaction.user.voice.channel != vc.channel:
-            await interaction.response.send_message("❌ Bạn cần ở trong cùng phòng call với bot để điều khiển nhạc!", ephemeral=True)
+
+        member = guild.get_member(interaction.user.id) or interaction.user
+        if not isinstance(member, discord.Member):
+            try:
+                member = await guild.fetch_member(interaction.user.id)
+            except Exception:
+                member = None
+
+        if not member:
+            await interaction.response.send_message("❌ Không xác định được thông tin thành viên.", ephemeral=True)
             return False
 
-        # Chỉ người yêu cầu bài hát đang phát hoặc 3 role Admin (QUẢN TRỊ VIÊN, CREATOR, KIỂM DUYỆT VIÊN) mới được điều khiển nút
-        if isinstance(interaction.user, discord.Member) and can_control_bot_room(interaction.user):
-            return True
+        # 3 role Admin (QUẢN TRỊ VIÊN, CREATOR, KIỂM DUYỆT VIÊN) luôn có quyền điều khiển nếu đang ở cùng phòng (hoặc đang ở trong guild khi quản lý phòng)
+        is_admin_controller = can_control_bot_room(member)
 
-        curr_track = current_tracks.get(interaction.guild.id)
-        requester = curr_track.get("requester") if curr_track else None
-        if requester and requester.id == interaction.user.id:
-            return True
+        if not is_admin_controller:
+            if not member.voice or member.voice.channel != vc.channel:
+                await interaction.response.send_message("❌ Bạn cần ở trong cùng phòng call với bot để điều khiển nhạc!", ephemeral=True)
+                return False
+            curr_track = current_tracks.get(guild.id)
+            requester = curr_track.get("requester") if curr_track else None
+            if requester and requester.id == member.id:
+                return True
 
-        if requester:
+            if requester:
+                await interaction.response.send_message(
+                    f"❌ Chỉ {requester.mention} (người yêu cầu phát nhạc) hoặc **QUẢN TRỊ VIÊN**, **CREATOR**, **KIỂM DUYỆT VIÊN** mới có quyền điều khiển các nút này!",
+                    ephemeral=True
+                )
+            else:
+                await interaction.response.send_message(
+                    "❌ Chỉ người yêu cầu phát nhạc hoặc **QUẢN TRỊ VIÊN**, **CREATOR**, **KIỂM DUYỆT VIÊN** mới có quyền điều khiển các nút này!",
+                    ephemeral=True
+                )
+            return False
+
+        # Với 3 role Admin: nếu đang ở room khác thì nhắc sang cùng room, còn ở cùng room hoặc không ở room nào (điều khiển từ xa) đều cho phép
+        if member.voice and member.voice.channel and member.voice.channel != vc.channel:
             await interaction.response.send_message(
-                f"❌ Chỉ {requester.mention} (người yêu cầu phát nhạc) hoặc **QUẢN TRỊ VIÊN**, **CREATOR**, **KIỂM DUYỆT VIÊN** mới có quyền điều khiển các nút này!",
+                f"❌ Bot đang phát ở phòng **{vc.channel.name}**. Bạn cần vào cùng phòng hoặc ngắt kết nối khỏi phòng khác để điều khiển!",
                 ephemeral=True
             )
-        else:
-            await interaction.response.send_message(
-                "❌ Chỉ người yêu cầu phát nhạc hoặc **QUẢN TRỊ VIÊN**, **CREATOR**, **KIỂM DUYỆT VIÊN** mới có quyền điều khiển các nút này!",
-                ephemeral=True
-            )
-        return False
+            return False
+
+        return True
 
     @discord.ui.button(label="⏮️ Phát lại bài trước", style=discord.ButtonStyle.secondary, custom_id="btn_music_prev", row=0)
     async def prev_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -1523,11 +1648,7 @@ async def play_next_in_queue(guild: discord.Guild):
         def after_playing(error):
             if error:
                 print(f"Lỗi phát nhạc ở {guild.name}: {error}")
-            fut = asyncio.run_coroutine_threadsafe(play_next_in_queue(guild), bot.loop)
-            try:
-                fut.result()
-            except Exception:
-                pass
+            asyncio.run_coroutine_threadsafe(play_next_in_queue(guild), bot.loop)
 
         voice_client.play(source, after=after_playing)
 
@@ -1684,7 +1805,7 @@ async def manage_voice_watcher(guild: discord.Guild):
             print(f"Không thể vào voice {target_room.name}: {e}")
 
 
-async def punish_voice_spammer(member: discord.Member, reason: str):
+async def punish_voice_spammer(member: discord.Member, reason: str, source_channel_id: int = 0):
     guild = member.guild
     key = (guild.id, member.id)
     now = datetime.now(timezone.utc)
@@ -1699,7 +1820,12 @@ async def punish_voice_spammer(member: discord.Member, reason: str):
         print(f"Không thể xử lý {member}: Role bot thấp hơn hoặc bằng role thành viên.")
         return
 
-    room_name = member.voice.channel.name if member.voice and member.voice.channel else "Phòng call"
+    voice_channel = (
+        member.voice.channel
+        if (member.voice and member.voice.channel)
+        else (guild.get_channel(source_channel_id) if source_channel_id else None)
+    )
+    room_name = voice_channel.name if voice_channel else "Phòng call"
 
     try:
         if member.voice and member.voice.channel:
@@ -1744,6 +1870,16 @@ async def punish_voice_spammer(member: discord.Member, reason: str):
         color=discord.Color.red() if count == 1 else discord.Color.dark_red()
     )
     log_embed.set_footer(text=f"Voice Security 24/7 • {now_vn}")
+
+    if voice_channel:
+        try:
+            await voice_channel.send(
+                content=f"🚫 Đã xử lý {member.mention} vì **{reason}** — bot đã kick khỏi phòng call và hạn chế **{duration_label}**!",
+                embed=log_embed
+            )
+        except Exception as e:
+            print(f"Không thể gửi thông báo xử lý voice vào {room_name}: {e}")
+
     await send_security_log(guild, log_embed)
 
 
@@ -1751,6 +1887,7 @@ async def _process_soundboard_event(data: dict):
     try:
         guild_id = int(data.get("guild_id") or 0)
         user_id = int(data.get("user_id") or 0)
+        channel_id = int(data.get("channel_id") or 0)
     except (TypeError, ValueError):
         return
 
@@ -1779,7 +1916,8 @@ async def _process_soundboard_event(data: dict):
         soundboard_spam[key].clear()
         await punish_voice_spammer(
             member,
-            f"Spam âm thanh Soundboard liên tục ({len(recent)} lần/{SOUNDBOARD_SPAM_WINDOW}s)"
+            f"Spam âm thanh Soundboard liên tục ({len(recent)} lần/{SOUNDBOARD_SPAM_WINDOW}s)",
+            source_channel_id=channel_id
         )
 
 
@@ -1957,16 +2095,42 @@ async def on_webhooks_update(channel):
 
 
 # ==========================================
-# SỰ KIỆN BOT, KIỂM DUYỆT & AUTO PHÁT NHẠC
+# SỰ KIỆN BOT, XỬ LÝ LỖI TOÀN CỤC & KIỂM DUYỆT
 # ==========================================
 
 @bot.event
 async def on_ready():
     print(f"Bot An Ninh Cấp Cao & Phát Nhạc đã đăng nhập: {bot.user}")
-    bot.add_view(MusicControlView())
+    if not bot._persistent_initialized:
+        bot._persistent_initialized = True
+        bot.add_view(MusicControlView())
+        if not cleanup_runtime_caches.is_running():
+            cleanup_runtime_caches.start()
+
     for guild in bot.guilds:
-        await update_member_count_channel(guild, force=True)
+        await update_member_count_channel(guild, force=False)
         await manage_voice_watcher(guild)
+
+
+@bot.event
+async def on_error(event_method, *args, **kwargs):
+    print(f"[Bot Error] Lỗi tại sự kiện {event_method} (bot vẫn tiếp tục chạy 24/7).")
+
+
+@bot.event
+async def on_command_error(ctx, error):
+    if isinstance(error, commands.CommandNotFound):
+        return
+    if isinstance(error, commands.MissingPermissions):
+        await ctx.send("❌ Bạn không đủ quyền để sử dụng lệnh này.")
+        return
+    if isinstance(error, commands.BotMissingPermissions):
+        await ctx.send("❌ Bot đang thiếu quyền trên server để thực hiện lệnh này.")
+        return
+    if isinstance(error, commands.MissingRequiredArgument):
+        await ctx.send("⚠️ Thiếu tham số cho lệnh. Hãy kiểm tra lại cú pháp.")
+        return
+    print(f"[Command Error] {ctx.command}: {error}")
 
 
 @bot.event
@@ -2406,9 +2570,27 @@ async def on_member_remove(member: discord.Member):
         await channel.send(embed=embed)
 
 
-# KHỞI CHẠY WEB SERVER VÀ BOT
+# KHỞI CHẠY WEB SERVER VÀ BOT 24/24 (CHỐNG DIE & CHỐNG RATE-LIMIT)
+async def run_bot_forever():
+    backoff = 20
+    try:
+        async with bot:
+            await bot.start(TOKEN, reconnect=True)
+    except discord.LoginFailure:
+        raise ValueError("DISCORD_TOKEN không hợp lệ! Hãy kiểm tra lại biến môi trường.")
+    except discord.HTTPException as e:
+        wait_time = 90 if e.status == 429 else backoff
+        print(f"[Discord HTTP {e.status}] Tạm nghỉ {wait_time}s (Flask vẫn giữ 200 OK) rồi tự khởi động lại sạch...")
+        await asyncio.sleep(wait_time)
+        os.execv(sys.executable, [sys.executable] + sys.argv)
+    except Exception as e:
+        print(f"[Connection Error] Mất kết nối ({e}). Nghỉ {backoff}s rồi tự khởi động lại sạch...")
+        await asyncio.sleep(backoff)
+        os.execv(sys.executable, [sys.executable] + sys.argv)
+
+
 if __name__ == "__main__":
     if not TOKEN:
         raise ValueError("Chưa cấu hình biến môi trường DISCORD_TOKEN!")
     keep_alive()
-    bot.run(TOKEN)
+    asyncio.run(run_bot_forever())
