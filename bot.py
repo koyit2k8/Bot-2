@@ -12,6 +12,7 @@ from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 import os
 import sys
+import traceback
 from flask import Flask
 from threading import Thread
 import yt_dlp
@@ -53,14 +54,19 @@ if env_cookies and env_cookies.strip():
 elif os.path.exists("cookies.txt"):
     COOKIE_FILE_PATH = "cookies.txt"
 
+BROWSER_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
+
 BASE_YTDL_OPTIONS = {
-    "format": "bestaudio[protocol!*=m3u8]/bestaudio/best",
+    "format": "bestaudio[protocol!*=m3u8][protocol!=m3u8_native]/bestaudio/best",
     "quiet": True,
     "no_warnings": True,
     "ignoreerrors": True,
     "skip_download": True,
     "default_search": "ytsearch",
     "source_address": "0.0.0.0",
+    "http_headers": {
+        "User-Agent": BROWSER_USER_AGENT
+    },
     "extractor_args": {
         "youtube": {
             "player_client": ["ios", "android_vr", "tv", "web"]
@@ -1218,7 +1224,7 @@ class MusicControlView(discord.ui.View):
             await interaction.response.send_message("❌ Không xác định được thông tin thành viên.", ephemeral=True)
             return False
 
-        # 3 role Admin (QUẢN TRỊ VIÊN, CREATOR, KIỂM DUYỆT VIÊN) luôn có quyền điều khiển nếu đang ở cùng phòng (hoặc đang ở trong guild khi quản lý phòng)
+        # 3 role Admin (QUẢN TRỊ VIÊN, CREATOR, KIỂM DUYỆT VIÊN) luôn có quyền điều khiển nếu đang ở cùng phòng (hoặc điều khiển từ xa)
         is_admin_controller = can_control_bot_room(member)
 
         if not is_admin_controller:
@@ -1242,7 +1248,6 @@ class MusicControlView(discord.ui.View):
                 )
             return False
 
-        # Với 3 role Admin: nếu đang ở room khác thì nhắc sang cùng room, còn ở cùng room hoặc không ở room nào (điều khiển từ xa) đều cho phép
         if member.voice and member.voice.channel and member.voice.channel != vc.channel:
             await interaction.response.send_message(
                 f"❌ Bot đang phát ở phòng **{vc.channel.name}**. Bạn cần vào cùng phòng hoặc ngắt kết nối khỏi phòng khác để điều khiển!",
@@ -1346,7 +1351,7 @@ def fetch_spotify_search_query(url: str) -> tuple:
         req = urllib.request.Request(
             url,
             headers={
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                "User-Agent": BROWSER_USER_AGENT,
                 "Accept-Language": "en-US,en;q=0.9",
             }
         )
@@ -1402,7 +1407,7 @@ def fetch_youtube_title_fallback(url: str) -> str:
     try:
         req = urllib.request.Request(
             url,
-            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+            headers={"User-Agent": BROWSER_USER_AGENT}
         )
         with urllib.request.urlopen(req, timeout=8) as resp:
             raw = resp.read(200000).decode("utf-8", errors="ignore")
@@ -1417,17 +1422,29 @@ def fetch_youtube_title_fallback(url: str) -> str:
     return ""
 
 
-def _ytdl_extract_valid(query_or_url: str) -> dict:
-    """Trích xuất stream hợp lệ (kiểm tra chắc chắn có stream URL, không nuốt lỗi thầm lặng)."""
-    info = ytdl_single.extract_info(query_or_url, download=False)
+def _pick_best_entry(entries: list) -> dict:
+    valid = [e for e in (entries or []) if e and e.get("url")]
+    if not valid:
+        raise ValueError("Không tìm thấy nguồn phát hợp lệ (có thể bị DRM hoặc chặn bản quyền).")
+    # Ưu tiên nguồn không phải HLS .m3u8 để tránh lỗi 403 Forbidden từ CDN SoundCloud
+    non_hls = [e for e in valid if ".m3u8" not in (e.get("url") or "")]
+    return non_hls[0] if non_hls else valid[0]
+
+
+def _ytdl_extract_valid(query_or_url: str, allow_skip_drm: bool = False) -> dict:
+    """Trích xuất stream hợp lệ; hỗ trợ bỏ qua các kết quả SoundCloud Go+ bị DRM khi tìm kiếm nhiều kết quả."""
+    if allow_skip_drm:
+        search_opts = {**YTDL_SINGLE_OPTIONS, "ignoreerrors": True}
+        with yt_dlp.YoutubeDL(search_opts) as ydl_search:
+            info = ydl_search.extract_info(query_or_url, download=False)
+    else:
+        info = ytdl_single.extract_info(query_or_url, download=False)
+
     if not info:
         raise ValueError("Không có dữ liệu trả về.")
 
     if "entries" in info:
-        entries = [e for e in (info.get("entries") or []) if e and e.get("url")]
-        if not entries:
-            raise ValueError("Không tìm thấy nguồn phát hợp lệ.")
-        info = entries[0]
+        info = _pick_best_entry(info.get("entries") or [])
 
     if not info.get("url"):
         raise ValueError("Thiếu đường dẫn stream âm thanh.")
@@ -1451,9 +1468,9 @@ def resolve_single_stream(url: str, fallback_title: str = "") -> dict:
             raise ValueError("Không thể đọc tên bài hát từ link Spotify này.")
 
         try:
-            info = _ytdl_extract_valid(f"ytsearch1:{search_query}")
+            info = _ytdl_extract_valid(f"ytsearch3:{search_query}", allow_skip_drm=True)
         except Exception:
-            info = _ytdl_extract_valid(f"scsearch1:{search_query}")
+            info = _ytdl_extract_valid(f"scsearch5:{search_query}", allow_skip_drm=True)
             note = " (tìm qua SoundCloud)"
     elif "youtube.com" in lower_url or "youtu.be" in lower_url:
         try:
@@ -1465,7 +1482,7 @@ def resolve_single_stream(url: str, fallback_title: str = "") -> dict:
             if not title:
                 raise yt_err
             display_fallback = title
-            info = _ytdl_extract_valid(f"scsearch1:{title}")
+            info = _ytdl_extract_valid(f"scsearch5:{title}", allow_skip_drm=True)
             note = " (tự động phát từ SoundCloud)"
     else:
         info = _ytdl_extract_valid(url)
@@ -1512,7 +1529,7 @@ def extract_tracks_fast(url: str) -> list:
                 "webpage_url": url,
                 "duration": 0,
             }]
-        raise ValueError("Không thể đọc dữ liệu từ đường dẫn này.")
+        raise ValueError("Không thể đọc dữ liệu từ đường dẫn này (hoặc bài hát bị DRM/chặn bản quyền).")
 
     if "entries" in info:
         tracks = []
@@ -1614,7 +1631,10 @@ async def play_next_in_queue(guild: discord.Guild):
                 continue
 
         is_hls = ".m3u8" in track["stream_url"]
-        before_opts = "-nostdin" if is_hls else "-nostdin -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
+        if is_hls:
+            before_opts = f'-nostdin -user_agent "{BROWSER_USER_AGENT}"'
+        else:
+            before_opts = f'-nostdin -user_agent "{BROWSER_USER_AGENT}" -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5'
 
         source = PrebufferedFFmpegOpusAudio(
             track["stream_url"],
@@ -1635,7 +1655,12 @@ async def play_next_in_queue(guild: discord.Guild):
 
         if not source._prebuffered:
             source.cleanup()
-            print(f"Bỏ qua bài không có dữ liệu âm thanh ({track.get('webpage_url')})")
+            print(f"Bỏ qua bài không có dữ liệu âm thanh / bị 403 ({track.get('webpage_url')})")
+            try:
+                if track.get("text_channel") and not track.get("from_list_music"):
+                    await track["text_channel"].send(f"⚠️ Nguồn phát bài **{track.get('title')}** bị chặn (403/DRM), bot đang tự bỏ qua.")
+            except Exception:
+                pass
             continue
 
         current_tracks[guild.id] = track
@@ -2114,7 +2139,8 @@ async def on_ready():
 
 @bot.event
 async def on_error(event_method, *args, **kwargs):
-    print(f"[Bot Error] Lỗi tại sự kiện {event_method} (bot vẫn tiếp tục chạy 24/7).")
+    print(f"[Bot Error] Lỗi tại sự kiện {event_method}:")
+    traceback.print_exc()
 
 
 @bot.event
