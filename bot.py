@@ -10,10 +10,17 @@ import unicodedata
 import urllib.request
 from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
+import logging
 import os
 import sys
 import traceback
 from flask import Flask
+
+try:
+    sys.stdout.reconfigure(line_buffering=True)
+    sys.stderr.reconfigure(line_buffering=True)
+except Exception:
+    pass
 from threading import Thread
 import yt_dlp
 
@@ -23,10 +30,22 @@ VN_TZ = timezone(timedelta(hours=7))
 # --- CẤU HÌNH WEB SERVER CHO RENDER & UPTIMEROBOT ---
 app = Flask('')
 
+bot_last_error = "Không có"
+
 @app.route('/')
 @app.route('/health')
 def home():
-    return "Bot Security Pro & Music is running 24/7!", 200
+    try:
+        if bot.is_ready() and bot.user:
+            ping_ms = round(bot.latency * 1000) if bot.latency else 0
+            return (
+                f"Bot Security Pro & Music ONLINE | User: {bot.user} | "
+                f"Servers: {len(bot.guilds)} | Ping: {ping_ms}ms | Last error: {bot_last_error}",
+                200,
+            )
+    except Exception:
+        pass
+    return f"Bot Security Pro & Music CONNECTING... | Last error: {bot_last_error}", 200
 
 def run_web():
     port = int(os.environ.get("PORT", 10000))
@@ -2598,19 +2617,32 @@ async def on_member_remove(member: discord.Member):
 
 # KHỞI CHẠY WEB SERVER VÀ BOT 24/24 (CHỐNG DIE & CHỐNG RATE-LIMIT)
 async def run_bot_forever():
+    global bot_last_error
     backoff = 20
+    discord.utils.setup_logging(level=logging.INFO)
+    print("[Startup] Đang kết nối tới Discord Gateway...", flush=True)
     try:
         async with bot:
             await bot.start(TOKEN, reconnect=True)
-    except discord.LoginFailure:
+    except discord.LoginFailure as e:
+        bot_last_error = f"LoginFailure: {e}"
+        print(f"[LỖI TOKEN] {bot_last_error}", flush=True)
         raise ValueError("DISCORD_TOKEN không hợp lệ! Hãy kiểm tra lại biến môi trường.")
+    except discord.PrivilegedIntentsRequired as e:
+        bot_last_error = f"Thiếu Privileged Intents trên Discord Developer Portal: {e}"
+        print(f"[LỖI INTENTS] {bot_last_error}", flush=True)
+        await asyncio.sleep(60)
+        os.execv(sys.executable, [sys.executable] + sys.argv)
     except discord.HTTPException as e:
+        bot_last_error = f"HTTP {e.status}: {e}"
         wait_time = 90 if e.status == 429 else backoff
-        print(f"[Discord HTTP {e.status}] Tạm nghỉ {wait_time}s (Flask vẫn giữ 200 OK) rồi tự khởi động lại sạch...")
+        print(f"[Discord HTTP {e.status}] Tạm nghỉ {wait_time}s (Flask vẫn giữ 200 OK) rồi tự khởi động lại sạch...", flush=True)
         await asyncio.sleep(wait_time)
         os.execv(sys.executable, [sys.executable] + sys.argv)
     except Exception as e:
-        print(f"[Connection Error] Mất kết nối ({e}). Nghỉ {backoff}s rồi tự khởi động lại sạch...")
+        bot_last_error = f"{type(e).__name__}: {e}"
+        print(f"[Connection Error] Mất kết nối ({e}). Nghỉ {backoff}s rồi tự khởi động lại sạch...", flush=True)
+        traceback.print_exc()
         await asyncio.sleep(backoff)
         os.execv(sys.executable, [sys.executable] + sys.argv)
 
