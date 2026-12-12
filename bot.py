@@ -6,6 +6,7 @@ import json
 import random
 import re
 import shutil
+import time
 import unicodedata
 import urllib.request
 from collections import defaultdict, deque
@@ -275,6 +276,9 @@ current_tracks = {}                  # {guild_id: track_dict}
 last_music_text_channel = {}         # {guild_id: TextChannel/VoiceChannel}
 skip_history_push = set()            # {guild_id}
 manual_music_stopped = set()         # {guild_id}
+stream_retry_counts = defaultdict(int)  # {guild_id: số lần tự nối lại bài đang phát}
+
+STREAM_URL_MAX_AGE = 900  # 15 phút: tự làm mới link stream nếu đã giải mã quá lâu để tránh đứt ống pipe
 
 # Bộ nhớ theo dõi & Chống lặp API (Anti-Rate-Limit)
 user_msg_timestamps = defaultdict(lambda: deque(maxlen=25))
@@ -404,7 +408,6 @@ def _role_matches_any(role_name: str, target_set_lower: set) -> bool:
         return False
     if norm in target_set_lower:
         return True
-    # Hỗ trợ trường hợp tên Role trên Discord có kèm emoji/icon hoặc ký tự trang trí (VD: "👑 CREATOR", "🛡️ QUẢN TRỊ VIÊN")
     return any(target in norm for target in target_set_lower)
 
 
@@ -448,6 +451,7 @@ def is_bot_busy_in_other_room(guild: discord.Guild, target_vc, actor: discord.Me
 async def stop_music_on_room_change(guild: discord.Guild):
     gid = guild.id
     manual_music_stopped.add(gid)
+    stream_retry_counts.pop(gid, None)
     music_queues[gid].clear()
     current_tracks.pop(gid, None)
     skip_history_push.add(gid)
@@ -788,7 +792,6 @@ async def handle_automute_button_interaction(interaction: discord.Interaction, c
         )
         return
 
-    # Đảo ngược trạng thái mute thực tế hiện tại của thành viên
     new_mute_state = not bool(target.voice.mute)
     BOT_VOICE_EDIT_BYPASS[(guild.id, target.id)] = datetime.now(timezone.utc).timestamp() + 4.0
 
@@ -1043,6 +1046,7 @@ async def start_single_or_playlist_from_list(guild: discord.Guild, voice_channel
         t["from_list_music"] = True
 
     manual_music_stopped.discard(guild.id)
+    stream_retry_counts.pop(guild.id, None)
     last_music_text_channel[guild.id] = notify_channel
 
     for t in reversed(tracks):
@@ -1095,6 +1099,7 @@ async def start_list_music_playback(guild: discord.Guild, voice_channel, notify_
         return
 
     manual_music_stopped.discard(guild.id)
+    stream_retry_counts.pop(guild.id, None)
     music_queues[guild.id].clear()
     music_queues[guild.id].extend(tracks)
     last_music_text_channel[guild.id] = notify_channel
@@ -1243,7 +1248,6 @@ class MusicControlView(discord.ui.View):
             await interaction.response.send_message("❌ Không xác định được thông tin thành viên.", ephemeral=True)
             return False
 
-        # 3 role Admin (QUẢN TRỊ VIÊN, CREATOR, KIỂM DUYỆT VIÊN) luôn có quyền điều khiển nếu đang ở cùng phòng (hoặc điều khiển từ xa)
         is_admin_controller = can_control_bot_room(member)
 
         if not is_admin_controller:
@@ -1286,11 +1290,14 @@ class MusicControlView(discord.ui.View):
             return
 
         prev_track = music_history[gid].pop()
+        prev_track.pop("seek_seconds", None)
         curr_track = current_tracks.get(gid)
         if curr_track:
+            curr_track.pop("seek_seconds", None)
             music_queues[gid].appendleft(curr_track)
         music_queues[gid].appendleft(prev_track)
         skip_history_push.add(gid)
+        stream_retry_counts.pop(gid, None)
 
         vc = interaction.guild.voice_client
         await interaction.response.send_message(f"⏮️ {interaction.user.mention} đã chọn phát lại bài trước: **{prev_track['title']}**")
@@ -1329,6 +1336,9 @@ class MusicControlView(discord.ui.View):
     async def skip_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not await self._check_music_control(interaction):
             return
+        gid = interaction.guild.id
+        skip_history_push.add(gid)
+        stream_retry_counts.pop(gid, None)
         vc = interaction.guild.voice_client
         if vc.is_playing() or vc.is_paused():
             vc.stop()
@@ -1342,6 +1352,7 @@ class MusicControlView(discord.ui.View):
             return
         gid = interaction.guild.id
         manual_music_stopped.add(gid)
+        stream_retry_counts.pop(gid, None)
         music_queues[gid].clear()
         current_tracks.pop(gid, None)
         vc = interaction.guild.voice_client
@@ -1445,7 +1456,6 @@ def _pick_best_entry(entries: list) -> dict:
     valid = [e for e in (entries or []) if e and e.get("url")]
     if not valid:
         raise ValueError("Không tìm thấy nguồn phát hợp lệ (có thể bị DRM hoặc chặn bản quyền).")
-    # Ưu tiên nguồn không phải HLS .m3u8 để tránh lỗi 403 Forbidden từ CDN SoundCloud
     non_hls = [e for e in valid if ".m3u8" not in (e.get("url") or "")]
     return non_hls[0] if non_hls else valid[0]
 
@@ -1511,6 +1521,7 @@ def resolve_single_stream(url: str, fallback_title: str = "") -> dict:
         "stream_url": info["url"],
         "webpage_url": info.get("webpage_url", url),
         "duration": info.get("duration") or 0,
+        "resolved_at": time.monotonic(),
     }
 
 
@@ -1584,6 +1595,7 @@ def extract_tracks_fast(url: str) -> list:
         "stream_url": info.get("url"),
         "webpage_url": info.get("webpage_url", url),
         "duration": info.get("duration") or 0,
+        "resolved_at": time.monotonic() if info.get("url") else 0,
     }]
 
 
@@ -1595,12 +1607,19 @@ def format_duration(seconds: int) -> str:
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
 
 
+def _is_stream_expired(track: dict) -> bool:
+    if not track.get("stream_url"):
+        return True
+    resolved_at = track.get("resolved_at") or 0
+    return (time.monotonic() - resolved_at) > STREAM_URL_MAX_AGE
+
+
 async def prefetch_next_track(guild_id: int):
     queue = music_queues.get(guild_id)
     if not queue:
         return
     next_track = queue[0]
-    if next_track.get("stream_url") or next_track.get("_prefetching"):
+    if not _is_stream_expired(next_track) or next_track.get("_prefetching"):
         return
     next_track["_prefetching"] = True
     try:
@@ -1621,18 +1640,49 @@ async def play_next_in_queue(guild: discord.Guild):
     if not voice_client or not voice_client.is_connected():
         music_queues[guild.id].clear()
         current_tracks.pop(guild.id, None)
+        stream_retry_counts.pop(guild.id, None)
         return
 
     last_played = current_tracks.get(guild.id)
+
+    # Kiểm tra nếu bài vừa phát bị đứt stream giữa chừng (Broken pipe / rớt mạng) thì tự nối lại đúng đoạn đang phát
+    if (
+        last_played
+        and guild.id not in skip_history_push
+        and guild.id not in manual_music_stopped
+        and last_played.get("duration", 0) > 30
+        and last_played.get("started_at")
+    ):
+        base_seek = last_played.get("seek_seconds", 0)
+        elapsed = base_seek + (time.monotonic() - last_played["started_at"])
+        remaining = last_played["duration"] - elapsed
+        if elapsed >= 5 and remaining > 12 and stream_retry_counts[guild.id] < 2:
+            stream_retry_counts[guild.id] += 1
+            retry_track = dict(last_played)
+            retry_track["stream_url"] = None  # Ép lấy lại URL stream mới từ nguồn
+            retry_track["seek_seconds"] = int(elapsed)
+            retry_track["is_resume_retry"] = True
+            current_tracks.pop(guild.id, None)
+            music_queues[guild.id].appendleft(retry_track)
+            print(f"[Music Auto-Recover] Phát hiện ngắt luồng giữa chừng '{retry_track['title']}' ở {int(elapsed)}s, đang nối lại...")
+            await asyncio.sleep(1.0)
+            await play_next_in_queue(guild)
+            return
+
+    stream_retry_counts.pop(guild.id, None)
+
     if guild.id in skip_history_push:
         skip_history_push.discard(guild.id)
     elif last_played:
-        music_history[guild.id].append(last_played)
+        clean_hist = dict(last_played)
+        clean_hist.pop("seek_seconds", None)
+        clean_hist.pop("is_resume_retry", None)
+        music_history[guild.id].append(clean_hist)
 
     while music_queues[guild.id]:
         track = music_queues[guild.id].popleft()
 
-        if not track.get("stream_url"):
+        if _is_stream_expired(track):
             try:
                 resolved = await asyncio.to_thread(
                     resolve_single_stream,
@@ -1650,30 +1700,44 @@ async def play_next_in_queue(guild: discord.Guild):
                 continue
 
         is_hls = ".m3u8" in track["stream_url"]
+        seek_sec = int(track.get("seek_seconds") or 0)
+        seek_flag = f" -ss {seek_sec}" if seek_sec > 0 else ""
+
+        # -loglevel error giúp loại bỏ log rác "Broken pipe" khi bấm skip/stop mà vẫn báo lỗi thật nếu có
+        # -rw_timeout 15000000 (15s) giúp FFmpeg nhận diện nghẽn mạng để tự reconnect thay vì treo chết luồng
         if is_hls:
-            before_opts = f'-nostdin -user_agent "{BROWSER_USER_AGENT}"'
+            before_opts = f'-nostdin -loglevel error -rw_timeout 15000000 -user_agent "{BROWSER_USER_AGENT}"{seek_flag}'
         else:
-            before_opts = f'-nostdin -user_agent "{BROWSER_USER_AGENT}" -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5'
+            before_opts = (
+                f'-nostdin -loglevel error -rw_timeout 15000000 -user_agent "{BROWSER_USER_AGENT}" '
+                f'-reconnect 1 -reconnect_streamed 1 -reconnect_on_network_error 1 -reconnect_delay_max 5{seek_flag}'
+            )
 
         source = PrebufferedFFmpegOpusAudio(
             track["stream_url"],
             executable=FFMPEG_EXECUTABLE,
             bitrate=64,
             before_options=before_opts,
-            options="-vn -af volume=0.8"
+            options="-vn -fflags +discardcorrupt -af volume=0.8"
         )
 
         # Nạp sẵn 3 khung Opus đầu trước khi VoiceClient.play() bắt đầu đồng hồ pacing
         await asyncio.to_thread(source.prepare, 3)
 
         if not voice_client.is_connected():
-            source.cleanup()
+            try:
+                source.cleanup()
+            except Exception:
+                pass
             music_queues[guild.id].clear()
             current_tracks.pop(guild.id, None)
             return
 
         if not source._prebuffered:
-            source.cleanup()
+            try:
+                source.cleanup()
+            except Exception:
+                pass
             print(f"Bỏ qua bài không có dữ liệu âm thanh / bị 403 ({track.get('webpage_url')})")
             try:
                 if track.get("text_channel") and not track.get("from_list_music"):
@@ -1682,6 +1746,8 @@ async def play_next_in_queue(guild: discord.Guild):
                 pass
             continue
 
+        track["started_at"] = time.monotonic()
+        is_resume_retry = bool(track.pop("is_resume_retry", False))
         current_tracks[guild.id] = track
 
         try:
@@ -1689,26 +1755,31 @@ async def play_next_in_queue(guild: discord.Guild):
         except Exception:
             pass
 
-        def after_playing(error):
+        def after_playing(error, _src=source):
+            try:
+                _src.cleanup()
+            except Exception:
+                pass
             if error:
                 print(f"Lỗi phát nhạc ở {guild.name}: {error}")
             asyncio.run_coroutine_threadsafe(play_next_in_queue(guild), bot.loop)
 
         voice_client.play(source, after=after_playing)
 
-        embed = discord.Embed(
-            title="🎵 ĐANG PHÁT NHẠC",
-            description=(
-                f"**[{track['title']}]({track['webpage_url']})**\n"
-                f"⏱️ Thời lượng: `{format_duration(track['duration'])}` • "
-                f"📋 Còn lại: `{len(music_queues[guild.id])} bài` • Yêu cầu bởi {track['requester'].mention}"
-            ),
-            color=discord.Color.green()
-        )
-        try:
-            await track["text_channel"].send(embed=embed, view=MusicControlView())
-        except Exception:
-            pass
+        if not is_resume_retry:
+            embed = discord.Embed(
+                title="🎵 ĐANG PHÁT NHẠC",
+                description=(
+                    f"**[{track['title']}]({track['webpage_url']})**\n"
+                    f"⏱️ Thời lượng: `{format_duration(track['duration'])}` • "
+                    f"📋 Còn lại: `{len(music_queues[guild.id])} bài` • Yêu cầu bởi {track['requester'].mention}"
+                ),
+                color=discord.Color.green()
+            )
+            try:
+                await track["text_channel"].send(embed=embed, view=MusicControlView())
+            except Exception:
+                pass
 
         if music_queues[guild.id]:
             asyncio.create_task(prefetch_next_track(guild.id))
@@ -1989,7 +2060,6 @@ async def on_socket_raw_receive(msg):
     if data.get("sound_id") is None:
         return
 
-    # Chạy bất đồng bộ qua create_task để không bao giờ chặn luồng gateway khi đang phát nhạc
     asyncio.create_task(_process_soundboard_event(data))
 
 
@@ -2008,13 +2078,11 @@ async def on_voice_state_update(member: discord.Member, before: discord.VoiceSta
     if member.bot or is_immune(member) or after.channel is None:
         return
 
-    # Auto-mute mic khi thành viên không miễn nhiễm join vào đúng phòng có bot & Admin (3 role kiểm soát)
     if before.channel != after.channel:
         vc = member.guild.voice_client
         if vc and vc.is_connected() and vc.channel == after.channel and has_room_admin_in_channel(after.channel):
             asyncio.create_task(auto_mute_on_join(member, after.channel))
 
-    # Bỏ qua kiểm tra spam nếu chính bot vừa thao tác mute/unmute thành viên này
     bypass_until = BOT_VOICE_EDIT_BYPASS.get((member.guild.id, member.id), 0.0)
     if datetime.now(timezone.utc).timestamp() < bypass_until:
         return
@@ -2279,6 +2347,8 @@ async def set_list_music(ctx):
 async def skip_music(ctx):
     vc = ctx.guild.voice_client
     if vc and (vc.is_playing() or vc.is_paused()):
+        skip_history_push.add(ctx.guild.id)
+        stream_retry_counts.pop(ctx.guild.id, None)
         vc.stop()
         await ctx.send("⏭️ Đã chuyển sang bài tiếp theo!")
     else:
@@ -2304,6 +2374,7 @@ async def resume_music(ctx):
 @bot.command(name="stop")
 async def stop_music(ctx):
     manual_music_stopped.add(ctx.guild.id)
+    stream_retry_counts.pop(ctx.guild.id, None)
     music_queues[ctx.guild.id].clear()
     current_tracks.pop(ctx.guild.id, None)
     vc = ctx.guild.voice_client
@@ -2672,7 +2743,6 @@ async def run_bot_forever():
             reconnect_attempt += 1
             await asyncio.sleep(wait_time)
 
-        # Reset sạch trạng thái Client mà KHÔNG khởi động lại tiến trình -> Flask giữ nguyên port 10000, không bao giờ lỗi Address already in use
         try:
             if hasattr(bot, "clear"):
                 bot.clear()
