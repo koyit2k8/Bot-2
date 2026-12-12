@@ -1703,13 +1703,13 @@ async def play_next_in_queue(guild: discord.Guild):
         seek_sec = int(track.get("seek_seconds") or 0)
         seek_flag = f" -ss {seek_sec}" if seek_sec > 0 else ""
 
-        # -loglevel error giúp loại bỏ log rác "Broken pipe" khi bấm skip/stop mà vẫn báo lỗi thật nếu có
+        # -loglevel fatal ẩn hoàn toàn thông báo "Broken pipe" vô hại của FFmpeg khi đóng pipe
         # -rw_timeout 15000000 (15s) giúp FFmpeg nhận diện nghẽn mạng để tự reconnect thay vì treo chết luồng
         if is_hls:
-            before_opts = f'-nostdin -loglevel error -rw_timeout 15000000 -user_agent "{BROWSER_USER_AGENT}"{seek_flag}'
+            before_opts = f'-nostdin -loglevel fatal -rw_timeout 15000000 -user_agent "{BROWSER_USER_AGENT}"{seek_flag}'
         else:
             before_opts = (
-                f'-nostdin -loglevel error -rw_timeout 15000000 -user_agent "{BROWSER_USER_AGENT}" '
+                f'-nostdin -loglevel fatal -rw_timeout 15000000 -user_agent "{BROWSER_USER_AGENT}" '
                 f'-reconnect 1 -reconnect_streamed 1 -reconnect_on_network_error 1 -reconnect_delay_max 5{seek_flag}'
             )
 
