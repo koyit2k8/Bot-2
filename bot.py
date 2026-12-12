@@ -2142,8 +2142,13 @@ async def on_webhooks_update(channel):
 # SỰ KIỆN BOT, XỬ LÝ LỖI TOÀN CỤC & KIỂM DUYỆT
 # ==========================================
 
+reconnect_attempt = 0
+
 @bot.event
 async def on_ready():
+    global reconnect_attempt, bot_last_error
+    reconnect_attempt = 0
+    bot_last_error = "Không có"
     print(f"Bot An Ninh Cấp Cao & Phát Nhạc đã đăng nhập: {bot.user}")
     if not bot._persistent_initialized:
         bot._persistent_initialized = True
@@ -2615,36 +2620,64 @@ async def on_member_remove(member: discord.Member):
         await channel.send(embed=embed)
 
 
-# KHỞI CHẠY WEB SERVER VÀ BOT 24/24 (CHỐNG DIE & CHỐNG RATE-LIMIT)
+# KHỞI CHẠY WEB SERVER VÀ BOT 24/24 (CHỐNG DIE, CHỐNG TRÙNG PORT & CHỐNG RATE-LIMIT 429)
 async def run_bot_forever():
-    global bot_last_error
-    backoff = 20
+    global bot_last_error, reconnect_attempt
     discord.utils.setup_logging(level=logging.INFO)
-    print("[Startup] Đang kết nối tới Discord Gateway...", flush=True)
-    try:
-        async with bot:
-            await bot.start(TOKEN, reconnect=True)
-    except discord.LoginFailure as e:
-        bot_last_error = f"LoginFailure: {e}"
-        print(f"[LỖI TOKEN] {bot_last_error}", flush=True)
-        raise ValueError("DISCORD_TOKEN không hợp lệ! Hãy kiểm tra lại biến môi trường.")
-    except discord.PrivilegedIntentsRequired as e:
-        bot_last_error = f"Thiếu Privileged Intents trên Discord Developer Portal: {e}"
-        print(f"[LỖI INTENTS] {bot_last_error}", flush=True)
-        await asyncio.sleep(60)
-        os.execv(sys.executable, [sys.executable] + sys.argv)
-    except discord.HTTPException as e:
-        bot_last_error = f"HTTP {e.status}: {e}"
-        wait_time = 90 if e.status == 429 else backoff
-        print(f"[Discord HTTP {e.status}] Tạm nghỉ {wait_time}s (Flask vẫn giữ 200 OK) rồi tự khởi động lại sạch...", flush=True)
-        await asyncio.sleep(wait_time)
-        os.execv(sys.executable, [sys.executable] + sys.argv)
-    except Exception as e:
-        bot_last_error = f"{type(e).__name__}: {e}"
-        print(f"[Connection Error] Mất kết nối ({e}). Nghỉ {backoff}s rồi tự khởi động lại sạch...", flush=True)
-        traceback.print_exc()
-        await asyncio.sleep(backoff)
-        os.execv(sys.executable, [sys.executable] + sys.argv)
+
+    while True:
+        print(f"[Startup] Đang kết nối tới Discord Gateway (lần thử #{reconnect_attempt + 1})...", flush=True)
+        try:
+            async with bot:
+                await bot.start(TOKEN, reconnect=True)
+        except discord.LoginFailure as e:
+            bot_last_error = f"LoginFailure: {e}"
+            print(f"[LỖI TOKEN] {bot_last_error}", flush=True)
+            raise ValueError("DISCORD_TOKEN không hợp lệ! Hãy kiểm tra lại biến môi trường.")
+        except discord.PrivilegedIntentsRequired as e:
+            bot_last_error = f"Thiếu Privileged Intents trên Discord Developer Portal: {e}"
+            print(f"[LỖI INTENTS] {bot_last_error}", flush=True)
+            await asyncio.sleep(60)
+        except discord.HTTPException as e:
+            bot_last_error = f"HTTP {e.status}: {e}"
+            if e.status == 429:
+                retry_after = 0.0
+                try:
+                    if e.response is not None:
+                        ra_hdr = e.response.headers.get("Retry-After")
+                        if ra_hdr:
+                            retry_after = float(ra_hdr)
+                except Exception:
+                    retry_after = 0.0
+                base_wait = min(120 * (2 ** min(reconnect_attempt, 3)), 600)
+                wait_time = int(max(retry_after + 15, base_wait)) + random.randint(5, 20)
+                print(
+                    f"[Discord HTTP 429] IP Render đang bị Discord/Cloudflare giới hạn (Retry-After={retry_after}s). "
+                    f"Tạm nghỉ {wait_time}s (Flask vẫn giữ 200 OK) rồi thử lại...",
+                    flush=True
+                )
+            else:
+                wait_time = min(20 * (2 ** min(reconnect_attempt, 3)), 180) + random.randint(2, 10)
+                print(
+                    f"[Discord HTTP {e.status}] Lỗi kết nối. Tạm nghỉ {wait_time}s (Flask vẫn giữ 200 OK) rồi thử lại...",
+                    flush=True
+                )
+            reconnect_attempt += 1
+            await asyncio.sleep(wait_time)
+        except Exception as e:
+            bot_last_error = f"{type(e).__name__}: {e}"
+            wait_time = min(20 * (2 ** min(reconnect_attempt, 3)), 180) + random.randint(2, 10)
+            print(f"[Connection Error] Mất kết nối ({e}). Nghỉ {wait_time}s rồi thử lại...", flush=True)
+            traceback.print_exc()
+            reconnect_attempt += 1
+            await asyncio.sleep(wait_time)
+
+        # Reset sạch trạng thái Client mà KHÔNG khởi động lại tiến trình -> Flask giữ nguyên port 10000, không bao giờ lỗi Address already in use
+        try:
+            if hasattr(bot, "clear"):
+                bot.clear()
+        except Exception as clear_err:
+            print(f"[Reset Client Warning] {clear_err}", flush=True)
 
 
 if __name__ == "__main__":
