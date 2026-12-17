@@ -232,9 +232,18 @@ DANGEROUS_EXTENSIONS = (
 # --- CẤU HÌNH NGƯỠNG AN NINH ---
 SPAM_WINDOW_SECONDS = 5
 MILD_SPAM_THRESHOLD = 6
-SEVERE_SPAM_THRESHOLD = 12
+SEVERE_SPAM_THRESHOLD = 10
 DUPLICATE_LIMIT = 4
 MASS_MENTION_LIMIT = 5
+
+# Auto phát hiện spam tin nhắn quá nhanh (mọi kênh chat kể cả chat room call)
+# Tăng cấp: Lần 1 = Block 10 phút | Lần 2 = Block 1 ngày | Lần 3 = BAN VĨNH VIỄN
+FAST_SPAM_WINDOW_SECONDS = 3.0     # Cửa sổ kiểm tra gửi nhanh (giây)
+FAST_SPAM_THRESHOLD = 5            # >= 5 tin nhắn bất kỳ trong 3 giây
+AUTO_BURST_MSG_COUNT = 4           # >= 4 tin nhắn liên tiếp bắn cực nhanh
+AUTO_BURST_MAX_SPAN_SECONDS = 1.4  # tổng thời gian từ tin 1 -> tin 4 <= 1.4s (auto/macro/copy-paste)
+CROSS_CHANNEL_SPAM_WINDOW = 6.0    # Cửa sổ kiểm tra spam rải nhiều kênh / phòng call
+CROSS_CHANNEL_SPAM_CHANNELS = 3    # >= 3 kênh khác nhau trong 6 giây
 
 # Anti-Raid & Anti-Nuke
 RAID_JOIN_THRESHOLD = 8
@@ -282,6 +291,7 @@ STREAM_URL_MAX_AGE = 900  # 15 phút: tự làm mới link stream nếu đã gi�
 
 # Bộ nhớ theo dõi & Chống lặp API (Anti-Rate-Limit)
 user_msg_timestamps = defaultdict(lambda: deque(maxlen=25))
+user_channel_timestamps = defaultdict(lambda: deque(maxlen=25))
 user_recent_contents = defaultdict(lambda: deque(maxlen=10))
 user_violations = defaultdict(int)
 join_timestamps = defaultdict(lambda: deque(maxlen=30))
@@ -331,6 +341,13 @@ async def cleanup_runtime_caches():
                 dq.popleft()
             if not dq:
                 dq_map.pop(key, None)
+
+    for key in list(user_channel_timestamps.keys()):
+        dq = user_channel_timestamps[key]
+        while dq and (now_dt - dq[0][0]).total_seconds() > 120:
+            dq.popleft()
+        if not dq:
+            user_channel_timestamps.pop(key, None)
 
     for key in list(user_recent_contents.keys()):
         dq = user_recent_contents[key]
@@ -508,7 +525,7 @@ async def send_security_log(guild: discord.Guild, embed: discord.Embed):
                 pass
 
 
-def check_message_violation(message: discord.Message):
+def check_message_violation(message: discord.Message, is_edit: bool = False):
     content = message.content or ""
     lowered, collapsed = normalize_text(content)
     guild_id = message.guild.id
@@ -535,24 +552,47 @@ def check_message_violation(message: discord.Message):
     if has_zalgo_spam(content):
         return "mild", "Gửi ký tự lỗi (Zalgo) gây giật lag kênh chat"
 
-    timestamps = user_msg_timestamps[key]
-    timestamps.append(now)
-    recent_5s = [t for t in timestamps if (now - t).total_seconds() <= SPAM_WINDOW_SECONDS]
-    if len(recent_5s) >= SEVERE_SPAM_THRESHOLD:
-        return "severe", f"Spam tấn công tốc độ cao ({len(recent_5s)} tin/{SPAM_WINDOW_SECONDS}s)"
-    if len(recent_5s) >= MILD_SPAM_THRESHOLD:
-        return "mild", f"Spam tin nhắn liên tục ({len(recent_5s)} tin/{SPAM_WINDOW_SECONDS}s)"
+    if not is_edit:
+        timestamps = user_msg_timestamps[key]
+        timestamps.append(now)
 
-    cleaned_content = content.strip().lower()
-    if cleaned_content:
-        recent_msgs = user_recent_contents[key]
-        recent_msgs.append((now, cleaned_content))
-        same_recent = [
-            m for t, m in recent_msgs
-            if (now - t).total_seconds() <= 15 and m == cleaned_content
-        ]
-        if len(same_recent) >= DUPLICATE_LIMIT:
-            return "mild", f"Spam lặp lại cùng một nội dung ({len(same_recent)} lần)"
+        ch_events = user_channel_timestamps[key]
+        ch_events.append((now, message.channel.id))
+
+        # 1. Auto phát hiện bắn tin cực nhanh kiểu tool/macro/copy-paste liên tục (L1: 10p | L2: 1 ngày | L3: Ban)
+        if len(timestamps) >= AUTO_BURST_MSG_COUNT:
+            burst_slice = list(timestamps)[-AUTO_BURST_MSG_COUNT:]
+            span = (burst_slice[-1] - burst_slice[0]).total_seconds()
+            if span <= AUTO_BURST_MAX_SPAN_SECONDS:
+                return "fast_spam", f"Spam auto/tốc độ cực nhanh ({AUTO_BURST_MSG_COUNT} tin/{span:.2f}s)"
+
+        # 2. Nhắn/gửi quá nhanh (>= 5 tin bất kỳ trong vòng 3 giây -> L1: 10p | L2: 1 ngày | L3: Ban)
+        recent_fast = [t for t in timestamps if (now - t).total_seconds() <= FAST_SPAM_WINDOW_SECONDS]
+        if len(recent_fast) >= FAST_SPAM_THRESHOLD:
+            return "fast_spam", f"Spam tin nhắn quá nhanh ({len(recent_fast)} tin/{FAST_SPAM_WINDOW_SECONDS:g}s)"
+
+        # 3. Auto phát hiện spam rải nhiều kênh chat / phòng call khác nhau (L1: 10p | L2: 1 ngày | L3: Ban)
+        recent_channels = {cid for t, cid in ch_events if (now - t).total_seconds() <= CROSS_CHANNEL_SPAM_WINDOW}
+        if len(recent_channels) >= CROSS_CHANNEL_SPAM_CHANNELS:
+            return "fast_spam", f"Spam đa kênh ({len(recent_channels)} kênh/{CROSS_CHANNEL_SPAM_WINDOW:g}s)"
+
+        # 4. Ngưỡng spam tổng trong 5 giây
+        recent_5s = [t for t in timestamps if (now - t).total_seconds() <= SPAM_WINDOW_SECONDS]
+        if len(recent_5s) >= SEVERE_SPAM_THRESHOLD:
+            return "severe", f"Spam tấn công tốc độ cao ({len(recent_5s)} tin/{SPAM_WINDOW_SECONDS}s)"
+        if len(recent_5s) >= MILD_SPAM_THRESHOLD:
+            return "mild", f"Spam tin nhắn liên tục ({len(recent_5s)} tin/{SPAM_WINDOW_SECONDS}s)"
+
+        cleaned_content = content.strip().lower()
+        if cleaned_content:
+            recent_msgs = user_recent_contents[key]
+            recent_msgs.append((now, cleaned_content))
+            same_recent = [
+                m for t, m in recent_msgs
+                if (now - t).total_seconds() <= 15 and m == cleaned_content
+            ]
+            if len(same_recent) >= DUPLICATE_LIMIT:
+                return "mild", f"Spam lặp lại cùng một nội dung ({len(same_recent)} lần)"
 
     total_mentions = len(message.mentions) + len(message.role_mentions)
     if total_mentions >= MASS_MENTION_LIMIT or message.mention_everyone:
@@ -642,11 +682,22 @@ async def apply_punishment(message: discord.Message, severity: str, reason: str)
             action_text = "🔨 **BAN VĨNH VIỄN** khỏi máy chủ"
             embed_color = discord.Color.dark_red()
             user_violations.pop(key, None)
+            user_msg_timestamps.pop(key, None)
+            user_channel_timestamps.pop(key, None)
+            user_recent_contents.pop(key, None)
         except Exception as e:
             print(f"Không thể ban {member}: {e}")
             return
     else:
-        user_violations[key] += 1
+        if severity == "fast_spam":
+            user_msg_timestamps.pop(key, None)
+            user_channel_timestamps.pop(key, None)
+            if user_violations[key] < 2:
+                user_violations[key] = 2
+            else:
+                user_violations[key] += 1
+        else:
+            user_violations[key] += 1
         count = user_violations[key]
 
         if count == 2:
@@ -671,9 +722,12 @@ async def apply_punishment(message: discord.Message, severity: str, reason: str)
                     pass
 
                 await guild.ban(member, reason=f"[Auto-Security] Tái phạm lần {count}: {reason}", delete_message_seconds=3600)
-                action_text = "🔨 **BAN VĨNH VIỄN** (Tái phạm sau lần Block thứ 2)"
+                action_text = "🔨 **BAN VĨNH VIỄN** (Tái phạm lần thứ 3)"
                 embed_color = discord.Color.dark_red()
                 user_violations.pop(key, None)
+                user_msg_timestamps.pop(key, None)
+                user_channel_timestamps.pop(key, None)
+                user_recent_contents.pop(key, None)
             except Exception as e:
                 print(f"Không thể ban {member}: {e}")
                 return
@@ -2280,7 +2334,7 @@ async def on_message_edit(before: discord.Message, after: discord.Message):
         return
 
     if isinstance(after.author, discord.Member) and not is_immune(after.author):
-        severity, reason = check_message_violation(after)
+        severity, reason = check_message_violation(after, is_edit=True)
         if severity:
             await apply_punishment(after, severity, f"{reason} (qua chỉnh sửa tin nhắn)")
 
@@ -2473,10 +2527,14 @@ async def set_log(ctx):
 @bot.command(name="resetwarn")
 @commands.has_permissions(administrator=True)
 async def reset_warn(ctx, member: discord.Member):
-    user_violations.pop((ctx.guild.id, member.id), None)
-    voice_violations.pop((ctx.guild.id, member.id), None)
-    punishment_cooldown.pop((ctx.guild.id, member.id), None)
-    voice_punish_cooldown.pop((ctx.guild.id, member.id), None)
+    key = (ctx.guild.id, member.id)
+    user_violations.pop(key, None)
+    voice_violations.pop(key, None)
+    user_msg_timestamps.pop(key, None)
+    user_channel_timestamps.pop(key, None)
+    user_recent_contents.pop(key, None)
+    punishment_cooldown.pop(key, None)
+    voice_punish_cooldown.pop(key, None)
     await ctx.send(f"✅ Đã xóa toàn bộ lịch sử vi phạm (chat & voice) cho {member.mention}.")
 
 
@@ -2586,6 +2644,7 @@ async def security_status(ctx):
         title="🛡️ TRẠNG THÁI AN NINH MÁY CHỦ",
         description=(
             f"• **Anti-Spam / Anti-Profanity / Anti-Phishing:** 🟢 Đang hoạt động\n"
+            f"• **Anti-Spam Siêu Tốc (mọi kênh & chat call):** 🟢 Bật (`{FAST_SPAM_THRESHOLD}` tin/`{FAST_SPAM_WINDOW_SECONDS:g}s`, `{AUTO_BURST_MSG_COUNT}` tin/`{AUTO_BURST_MAX_SPAN_SECONDS:g}s`, `{CROSS_CHANNEL_SPAM_CHANNELS}` kênh/`{CROSS_CHANNEL_SPAM_WINDOW:g}s` — L1: 10p | L2: 1 ngày | L3: Ban)\n"
             f"• **An ninh Voice & Soundboard (24/7 Auto):** 🟢 Đang hoạt động\n"
             f"• **Auto-Mute phòng có Admin (3 role kiểm soát):** 🟢 Đang hoạt động\n"
             f"• **Auto Phát Nhạc & Playlist (YT/SC/Spotify):** 🟢 Sẵn sàng\n"
